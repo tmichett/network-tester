@@ -1,0 +1,20 @@
+Local: en14  5 Gbps (5000Base-T)
+
+192.168.15.57
+  Link: enp44s0u2  2.5 Gbps
+  Expected: about 280–295 MB/s for 2.5 Gigabit
+  TCP push:  2.35 Gbps    294 MB/s    256 MB in 0.87 s
+  TCP pull:  2.35 Gbps    294 MB/s    256 MB in 0.87 s
+  UDP push:  sent 2.23 Gbps, received 2.23 Gbps (279 MB/s), loss 0.0%
+  UDP pull:  sent 2.23 Gbps, received 2.27 Gbps (284 MB/s), loss 0.3%
+
+Summary
+
+192.168.15.57
+  Link: enp44s0u2  2.5 Gbps
+  TCP push:  2.35 Gbps    294 MB/s    256 MB in 0.87 s
+  TCP pull:  2.35 Gbps    294 MB/s    256 MB in 0.87 s
+  UDP push:  sent 2.23 Gbps, received 2.23 Gbps (279 MB/s), loss 0.0%
+  UDP pull:  sent 2.23 Gbps, received 2.27 Gbps (284 MB/s), loss 0.3%
+
+Report: /Users/travis/Github/network-tester/netspeed-20261217-134418.txt

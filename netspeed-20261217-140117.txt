@@ -1,0 +1,20 @@
+netspeed report
+2026-12-17 14:01
+
+Local
+  NIC: en14  10 Gbps capable
+  Link: 5 Gbps negotiated (5000Base-T)
+  en14 can do 10 Gbps, but the link negotiated at 5 Gbps. A slower switch port or a
+  lower-grade cable will do that.
+
+192.168.15.57
+  NIC: enp44s0u2  2.5 Gbps capable
+  Link: 2.5 Gbps negotiated
+  Partner: 2.5 Gbps advertised
+  TCP push:  2.35 Gbps    294 MB/s    256 MB in 0.87 s
+  TCP pull:  2.36 Gbps    294 MB/s    256 MB in 0.87 s
+  UDP push:  sent 2.23 Gbps, received 2.23 Gbps (279 MB/s), loss 0.0%
+  UDP pull:  sent 2.23 Gbps, received 2.29 Gbps (286 MB/s), loss 13.6% (incomplete file)
+  enp44s0u2 can do 2.5 Gbps and the link negotiated at that rate. The other end
+  advertises 2.5 Gbps. TCP throughput meets the expected range for 2.5 Gigabit (280–295
+  MB/s).

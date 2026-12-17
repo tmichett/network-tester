@@ -16,6 +16,7 @@ import glob
 import hmac
 import json
 import os
+from datetime import datetime
 import platform
 import re
 import secrets
@@ -117,6 +118,7 @@ class Settings:
     hosts: list[str] | None = None
     connect_timeout: float = CONNECT_TIMEOUT
     config_path: str | None = None
+    output: str | None = None
 
     def __post_init__(self) -> None:
         if self.hosts is None:
@@ -345,6 +347,60 @@ def parse_ethtool_speed(text: str) -> int | None:
     return interpret_speed(match.group(1))
 
 
+def _speeds_in(text: str) -> list[int]:
+    speeds = []
+    for token in re.findall(r"(?i)\d+(?:\.\d+)?\s*g?base[-a-z0-9]*", text):
+        mbps = media_to_mbps(token)
+        if mbps:
+            speeds.append(mbps)
+    return speeds
+
+
+def _ethtool_section(text: str, header: str) -> list[int]:
+    speeds: list[int] = []
+    capture = False
+    for line in text.splitlines():
+        if header in line:
+            capture = True
+            speeds.extend(_speeds_in(line.split(":", 1)[-1]))
+            continue
+        if not capture:
+            continue
+        if ":" in line:
+            break
+        speeds.extend(_speeds_in(line))
+    return speeds
+
+
+def parse_ethtool_link(text: str) -> dict:
+    """Negotiated speed, the NIC's fastest mode, and the far end's fastest mode."""
+    supported = _ethtool_section(text, "Supported link modes:")
+    partner = _ethtool_section(text, "Link partner advertised link modes:")
+    return {
+        "mbps": parse_ethtool_speed(text),
+        "nic_mbps": max(supported) if supported else None,
+        "partner_mbps": max(partner) if partner else None,
+    }
+
+
+def parse_supported_media(text: str) -> int | None:
+    """Fastest speed in a macOS ``ifconfig -m`` supported-media list."""
+    speeds: list[int] = []
+    capture = False
+    for raw in text.splitlines():
+        if "supported media:" in raw:
+            capture = True
+            continue
+        if not capture:
+            continue
+        if "media" not in raw:
+            break
+        mbps = media_to_mbps(raw)
+        if mbps:
+            speeds.append(mbps)
+    return max(speeds) if speeds else None
+
+
 def parse_route_dev(text: str) -> str | None:
     match = re.search(r"\bdev\s+(\S+)", text)
     if not match:
@@ -439,10 +495,11 @@ def detect_linux(peer: str | None) -> dict:
     target = peer or "1.1.1.1"
     iface = parse_route_dev(_run_text(["ip", "-o", "route", "get", target]))
     if not iface:
-        return {"iface": None, "mbps": None, "detail": "unknown"}
+        return {"iface": None, "mbps": None, "detail": "unknown", "nic_mbps": None, "partner_mbps": None}
+    ethtool = parse_ethtool_link(_run_text(["ethtool", iface]) if shutil.which("ethtool") else "")
     own = interpret_speed(_read_text(Path(f"/sys/class/net/{iface}/speed")))
-    if own is None and shutil.which("ethtool"):
-        own = parse_ethtool_speed(_run_text(["ethtool", iface]))
+    if own is None:
+        own = ethtool["mbps"]
     slaves: list[tuple[str, int]] = []
     brif = Path(f"/sys/class/net/{iface}/brif")
     if brif.is_dir():
@@ -457,18 +514,31 @@ def detect_linux(peer: str | None) -> dict:
         detail = unknown_detail(_driver_name(iface), iface)
     if _read_text(Path(f"/sys/class/net/{iface}/operstate")) == "down":
         detail = f"{detail}, link down" if detail else "link down"
-    return {"iface": iface, "mbps": mbps, "detail": detail}
+    return {
+        "iface": iface,
+        "mbps": mbps,
+        "detail": detail,
+        "nic_mbps": ethtool["nic_mbps"],
+        "partner_mbps": ethtool["partner_mbps"],
+    }
 
 
 def detect_darwin(peer: str | None) -> dict:
     target = peer if peer else "default"
     iface = parse_darwin_iface(_run_text(["route", "-n", "get", target]))
     if not iface:
-        return {"iface": None, "mbps": None, "detail": "unknown"}
-    mbps, token = parse_ifconfig_media(_run_text(["ifconfig", iface]))
-    if mbps:
-        return {"iface": iface, "mbps": mbps, "detail": token or ""}
-    return {"iface": iface, "mbps": None, "detail": "unknown"}
+        return {"iface": None, "mbps": None, "detail": "unknown", "nic_mbps": None, "partner_mbps": None}
+    text = _run_text(["ifconfig", "-m", iface])
+    if "supported media:" not in text:
+        text = _run_text(["ifconfig", iface])
+    mbps, token = parse_ifconfig_media(text)
+    return {
+        "iface": iface,
+        "mbps": mbps,
+        "detail": token or ("" if mbps else "unknown"),
+        "nic_mbps": parse_supported_media(text),
+        "partner_mbps": None,
+    }
 
 
 def detect_link(peer: str | None = None) -> dict:
@@ -516,6 +586,7 @@ examples:
   python3 netspeed.py --user root --key ~/.ssh/lab_ed25519 172.25.250.10
   python3 netspeed.py --proto tcp --direction push --size 1G workstation
   python3 netspeed.py --proto udp --time 10 --bandwidth 1G workstation
+  python3 netspeed.py --output ~/netspeed-reports workstation
   python3 netspeed.py
 
 config file (~/.config/network-tester/config or /etc/network-tester/config):
@@ -529,6 +600,7 @@ config file (~/.config/network-tester/config or /etc/network-tester/config):
   size = 256M
   proto = both
   direction = both
+  # output = ~/netspeed-reports
 
 Flags override the config file. strict_host_keys defaults to no, so rebuilt
 student VMs still connect: SSH does not read, write, or update host keys.
@@ -539,6 +611,12 @@ The SSH key must log in without a password prompt. If the key has a
 passphrase, load it into the agent first. With no key set, OpenSSH uses
 its default keys and agent. In the interactive prompt, Tab completes the
 key path and a leading ~ is expanded.
+
+Each run writes a report file. The default name is netspeed-YYYYMMDD-HHMMSS.txt
+in the current directory. --output sets the file, or a directory that
+receives that timestamped name. The file lists what each NIC can do, the
+speed the link negotiated, and whether the transfers match that link. The
+screen prints the file path. The file does not.
 
 expected speeds:
 {table}
@@ -610,6 +688,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         help=f"Seconds to wait for SSH and the listener (default: {CONNECT_TIMEOUT})",
     )
+    parser.add_argument(
+        "--output",
+        help="Report file, or a directory for netspeed-YYYYMMDD-HHMMSS.txt",
+    )
     parser.set_defaults(strict_host_keys=None)
     return parser
 
@@ -661,6 +743,9 @@ def parse_config(path: Path, home: Path) -> dict:
         )
     if parser.has_option("test", "bandwidth"):
         data["bandwidth"] = parse_bandwidth(parser.get("test", "bandwidth"))
+    if parser.has_option("test", "output"):
+        output = parser.get("test", "output").strip()
+        data["output"] = str(Path(output).expanduser()) if output else None
     return data
 
 
@@ -702,6 +787,12 @@ def load_settings(argv: list[str], home: Path | None = None, etc_dir: Path | Non
                 args.connect_timeout if args.connect_timeout is not None else CONNECT_TIMEOUT
             ),
             config_path=str(config_path) if config_path else None,
+            output=_pick(
+                str(Path(args.output).expanduser()) if args.output else None,
+                config,
+                "output",
+                None,
+            ),
         )
     except ValueError as exc:
         die(str(exc))
@@ -1862,22 +1953,269 @@ def expand_mode(value: str, choices: tuple[str, ...]) -> list[str]:
     return [value]
 
 
-def run_host(settings: Settings, host: str, local: dict) -> bool:
+def device_speed_lines(info: dict) -> list[str]:
+    """NIC capability, negotiated link, and the far end when ethtool reports it."""
+    lines = []
+    iface = info.get("iface")
+    nic = info.get("nic_mbps")
+    link = info.get("mbps")
+    partner = info.get("partner_mbps")
+    detail = (info.get("detail") or "").strip()
+    if nic:
+        name = f"{iface}  " if iface else ""
+        lines.append(f"  NIC: {name}{format_link_mbps(int(nic))} capable")
+    if link:
+        extra = f" ({detail})" if detail else ""
+        lines.append(f"  Link: {format_link_mbps(int(link))} negotiated{extra}")
+    elif detail:
+        name = f"{iface}  " if iface else ""
+        lines.append(f"  Link: {name}{detail}")
+    elif not nic:
+        lines.append("  Link: unknown")
+    if partner:
+        lines.append(f"  Partner: {format_link_mbps(int(partner))} advertised")
+    return lines
+
+
+def wrap_text(text: str, width: int = 88, indent: str = "  ") -> list[str]:
+    lines: list[str] = []
+    current = indent
+    for word in text.split():
+        if current != indent and len(current) + 1 + len(word) > width:
+            lines.append(current.rstrip())
+            current = indent + word
+        elif current == indent:
+            current = indent + word
+        else:
+            current = f"{current} {word}"
+    if current.strip():
+        lines.append(current.rstrip())
+    return lines
+
+
+def negotiation_sentence(info: dict) -> str | None:
+    """How the NIC's capability compares with the speed that actually came up."""
+    iface = info.get("iface") or "This adapter"
+    nic = info.get("nic_mbps")
+    link = info.get("mbps")
+    partner = info.get("partner_mbps")
+    if not nic and not link:
+        return None
+    if nic and link and int(nic) > int(link):
+        nic_text = format_link_mbps(int(nic))
+        link_text = format_link_mbps(int(link))
+        if partner and int(partner) <= int(link):
+            return (
+                f"{iface} can do {nic_text}, but the link negotiated at {link_text}. "
+                f"The other end only advertises {format_link_mbps(int(partner))}, so the "
+                f"switch port or the far adapter is the limit, not this NIC."
+            )
+        if partner and int(partner) > int(link):
+            cable = (
+                " A cable that cannot carry the faster rate, such as CAT5 or a long "
+                "CAT5e run, is a likely cause."
+                if int(link) <= 1000 and int(nic) >= 2500
+                else " A cable or switch port below what both ends advertise will negotiate down like this."
+            )
+            return (
+                f"{iface} can do {nic_text} and the other end advertises "
+                f"{format_link_mbps(int(partner))}, but the link only negotiated at {link_text}."
+                + cable
+            )
+        return (
+            f"{iface} can do {nic_text}, but the link negotiated at {link_text}. "
+            f"A slower switch port or a lower-grade cable will do that."
+        )
+    if nic and link:
+        sentence = (
+            f"{iface} can do {format_link_mbps(int(nic))} and the link negotiated at that rate."
+        )
+        if partner:
+            sentence += f" The other end advertises {format_link_mbps(int(partner))}."
+        return sentence
+    if link:
+        return f"{iface} link negotiated at {format_link_mbps(int(link))}."
+    return f"{iface} can do {format_link_mbps(int(nic))}, but no negotiated speed was reported."
+
+
+def _best_measurement(measurements: list[dict]) -> tuple[str, float] | None:
+    """Prefer a TCP rate. Returns (proto, bits per second)."""
+    best: tuple[tuple[int, float], str, float] | None = None
+    for result in measurements:
+        seconds = float(result.get("seconds") or 0)
+        if seconds <= 0:
+            continue
+        rate = float(result.get("bytes") or 0) / seconds * 8
+        proto = str(result.get("proto") or "")
+        rank = (0 if proto == "tcp" else 1, -rate)
+        if best is None or rank < best[0]:
+            best = (rank, proto.upper() or "Transfer", rate)
+    if best is None:
+        return None
+    return best[1], best[2]
+
+
+def _in_expected_range(byte_rate: float, mbps: int) -> bool:
+    row = row_for(mbps)
+    if row is None:
+        return False
+    return byte_rate >= 0.5 * row.typical_low * 1_000_000
+
+
+def _matching_slower_tier(byte_rate: float, bottleneck: int) -> SpeedRow | None:
+    slower = [row for row in EXPECTED if row.mbps < bottleneck]
+    for row in sorted(slower, key=lambda item: item.mbps, reverse=True):
+        wire = row.mbps * 1_000_000 / 8
+        if _in_expected_range(byte_rate, row.mbps) and byte_rate <= wire * 1.2:
+            return row
+    return None
+
+
+def throughput_sentence(bottleneck: int | None, measurements: list[dict]) -> str:
+    found = _best_measurement(measurements)
+    if found is None:
+        return "No transfer completed, so the link speed was not checked against a speed test."
+    kind, rate = found
+    byte_rate = rate / 8
+    ceiling = UDP_MAX_PPS * UDP_MAX_DATAGRAM * 8
+    if (
+        kind == "UDP"
+        and bottleneck
+        and bottleneck * 1_000_000 > ceiling * 1.05
+        and rate >= 0.8 * ceiling
+    ):
+        return (
+            f"UDP reached {format_bitrate(rate)}, near this tool's UDP ceiling of about "
+            f"2.2 Gbps, so it does not prove the full link."
+        )
+    row = row_for(bottleneck) if bottleneck else None
+    if row and _in_expected_range(byte_rate, row.mbps):
+        return f"{kind} throughput meets the expected range for {row.name} ({row.typical})."
+    slower = _matching_slower_tier(byte_rate, bottleneck) if bottleneck else None
+    if slower and row:
+        return (
+            f"{kind} throughput is about {format_bitrate(rate)}, closer to {slower.name} "
+            f"than to the {row.name} link. The reported link is faster than the transfer, "
+            f"which points to a cable, a switch, or a busy host."
+        )
+    if row:
+        return (
+            f"{kind} throughput was {format_bitrate(rate)}, below the expected range for "
+            f"{row.name} ({row.typical})."
+        )
+    return f"{kind} throughput was {format_bitrate(rate)}."
+
+
+def assess_path(local: dict, remote: dict, measurements: list[dict]) -> str:
+    parts = []
+    remote_sentence = negotiation_sentence(remote)
+    if remote_sentence:
+        parts.append(remote_sentence)
+    parts.append(throughput_sentence(bottleneck_mbps(local, remote), measurements))
+    return " ".join(parts)
+
+
+def local_block(local: dict) -> list[str]:
+    lines = ["Local", *device_speed_lines(local)]
+    sentence = negotiation_sentence(local)
+    if sentence:
+        lines.extend(wrap_text(sentence))
+    return lines
+
+
+def host_block(report: dict) -> list[str]:
+    lines = [str(report["name"]), *device_speed_lines(report.get("remote") or {})]
+    results = list(report.get("results") or [])
+    if results:
+        for item in results:
+            for line in str(item).splitlines() or [""]:
+                lines.append(f"  {line}")
+    else:
+        lines.append("  no test results")
+    if report.get("remote") or report.get("measurements"):
+        lines.extend(
+            wrap_text(
+                assess_path(
+                    report.get("local") or {},
+                    report.get("remote") or {},
+                    report.get("measurements") or [],
+                )
+            )
+        )
+    return lines
+
+
+def format_summary(local: dict, reports: list[dict]) -> list[str]:
+    """Closing block: NIC, negotiated link, results, and whether they agree."""
+    lines = ["Summary", "", *local_block(local)]
+    for report in reports:
+        lines.append("")
+        lines.extend(host_block(report))
+    return lines
+
+
+def render_report(local: dict, reports: list[dict], stamp: datetime) -> str:
+    lines = ["netspeed report", stamp.strftime("%Y-%m-%d %H:%M"), "", *local_block(local), ""]
+    for report in reports:
+        lines.extend(host_block(report))
+        lines.append("")
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def report_filename(stamp: datetime) -> str:
+    return stamp.strftime("netspeed-%Y%m%d-%H%M%S.txt")
+
+
+def report_path(settings: Settings, stamp: datetime | None = None) -> Path:
+    when = stamp or datetime.now()
+    name = report_filename(when)
+    if settings.output:
+        path = Path(settings.output).expanduser()
+        if path.is_dir():
+            return path / name
+        return path
+    return Path.cwd() / name
+
+
+def write_report(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def run_host(settings: Settings, host: str, local: dict) -> dict:
     token = secrets.token_hex(16)
-    print(display_name(host))
+    name = display_name(host)
+    report: dict = {
+        "name": name,
+        "link": "unknown",
+        "results": [],
+        "measurements": [],
+        "lines": [],
+        "ok": True,
+        "local": local,
+        "remote": {},
+    }
+
+    def emit(text: str) -> None:
+        print(text)
+        report["lines"].extend(text.splitlines())
+
+    emit(name)
     copied = False
     session: Session | None = None
-    ok = True
     try:
         copy_script(settings, host, token)
         copied = True
         start_remote(settings, host, token)
         session, remote_link = wait_session(host, settings.port, token, settings.connect_timeout)
-        print(f"  Link: {format_link(remote_link)}")
+        report["link"] = format_link(remote_link)
+        report["remote"] = remote_link
+        for speed_line in device_speed_lines(remote_link):
+            emit(speed_line)
         mbps = bottleneck_mbps(local, remote_link)
         hint = expected_hint(mbps)
         if hint:
-            print(f"  Expected: {hint}")
+            emit(f"  Expected: {hint}")
         bandwidth = choose_bandwidth(local, remote_link, settings.bandwidth)
         nbytes, seconds = transfer_limits(settings)
         for proto in expand_mode(settings.proto, ("tcp", "udp")):
@@ -1887,22 +2225,30 @@ def run_host(settings: Settings, host: str, local: dict) -> bool:
                 try:
                     result = session.transfer(proto, direction, nbytes, seconds, bandwidth)
                 except Exception as exc:
-                    ok = False
-                    print(f"  {label}: FAILED: {exc}")
+                    report["ok"] = False
+                    failed = f"{label}: FAILED: {exc}"
+                    report["results"].append(failed)
+                    emit(f"  {failed}")
                     break
-                print(f"  {format_result(result)}")
+                line = format_result(result)
+                report["results"].append(line)
+                report["measurements"].append(result)
+                emit(f"  {line}")
                 note = slow_note(mbps, result)
                 if note:
-                    print(f"  note: {note}")
-            if not ok:
+                    report["results"].append(f"note: {note}")
+                    emit(f"  note: {note}")
+            if not report["ok"]:
                 break
     except Exception as exc:
-        ok = False
+        report["ok"] = False
         log = remote_log(settings, host, token) if copied else ""
         message = str(exc)
         if log:
             message = f"{message}\n  remote log:\n{_indent(log)}"
-        print(f"  FAILED: {message}")
+        failed = f"FAILED: {message}"
+        report["results"].append(failed)
+        emit(f"  {failed}")
     finally:
         if session is not None:
             try:
@@ -1912,18 +2258,37 @@ def run_host(settings: Settings, host: str, local: dict) -> bool:
             session.close()
         if copied:
             cleanup_remote(settings, host, token)
-    return ok
+    return report
 
 
 def run_controller(settings: Settings) -> int:
     local = detect_link(settings.hosts[0] if settings.hosts else None)
-    print(f"Local: {format_link(local)}")
+    nic = local.get("nic_mbps")
+    local_line = f"Local: {format_link(local)}"
+    if nic:
+        local_line += f", NIC {format_link_mbps(int(nic))} capable"
+    print(local_line)
     print()
+    reports: list[dict] = []
     failed = 0
     for host in settings.hosts or []:
-        if not run_host(settings, host, local):
+        report = run_host(settings, host, local)
+        reports.append(report)
+        if not report["ok"]:
             failed += 1
         print()
+    summary = format_summary(local, reports)
+    for line in summary:
+        print(line)
+    path = report_path(settings)
+    text = render_report(local, reports, datetime.now())
+    try:
+        write_report(path, text)
+    except OSError as exc:
+        print(f"could not write report {path}: {exc}", file=sys.stderr)
+    else:
+        print()
+        print(f"Report: {path}")
     return 1 if failed else 0
 
 

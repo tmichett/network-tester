@@ -30,8 +30,10 @@
 
 - Linux uses `ip route get` and `/sys/class/net/<iface>/speed`, then `ethtool` when sysfs has no speed. A bridge with no speed of its own reports the slowest slave that has one.
 - A missing or nonsense speed (`<= 0` or `>= 65535`) prints `unknown`. Virtual drivers and `vnet`/`virbr`/`tap`/`tun`/`veth` names print `unknown (virtual NIC)`.
-- macOS uses `route -n get` and the `ifconfig` media line.
+- macOS uses `route -n get` and `ifconfig -m`. The active media is the negotiated link. The fastest supported media is what the NIC can do.
+- Linux reads the negotiated speed from sysfs, then ethtool. ethtool's supported link modes are the NIC's capability. Link partner advertised modes are the switch or far adapter.
 - Rates are decimal: 1 MB/s = 1,000,000 bytes/s. The report prints Mbps or Gbps and MB/s or GB/s.
+- The run writes `netspeed-YYYYMMDD-HHMMSS.txt` in the current directory. `--output` sets the file, or a directory for the timestamped name. `[test] output` does the same when the flag is absent. The file is the neat summary: NIC capability, negotiated link, partner advertisement when known, test results, and a short note on whether those agree or a cable or switch is the likely limit. The screen prints the file path. The file does not include that path.
 - When the slower known link speed is 100, 1000, 2500, 5000, or 10000 Mbps, the report names the matching expected range. A result under half of that range's low end adds a note.
 - `--help` prints examples, the config, and this table:
 

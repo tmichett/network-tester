@@ -29,6 +29,8 @@ cp config.example.ini ~/.config/network-tester/config
 
 With no hosts, in a terminal, the script prompts for the hosts, user, key, host-key mode, protocol, direction, and size.
 
+The written report lists what each NIC can do, the speed the link negotiated, the test results, and whether those agree. A 2.5 Gbps NIC negotiated at 1 Gbps, or a transfer that only reaches gigabit on a faster link, is called out as a likely switch or cable limit. The screen prints the report path. The file does not. The default name is `netspeed-YYYYMMDD-HHMMSS.txt` in the current directory. `--output` names the file, or a directory for that name.
+
 Targets need Python 3 and SSH. The controller runs on Linux or macOS. Development tests use uv:
 
 ```bash

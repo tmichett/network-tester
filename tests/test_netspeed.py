@@ -7,6 +7,7 @@ import subprocess
 import sys
 import threading
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -65,6 +66,140 @@ def test_format_tcp_and_udp_lines():
     )
     assert small_loss.endswith("loss 2.0%")
     assert "incomplete" not in small_loss
+
+
+ETHTOOL_2G5 = """
+	Supported link modes:   10baseT/Half 10baseT/Full
+	                        100baseT/Half 100baseT/Full
+	                        1000baseT/Full
+	                        2500baseT/Full
+	Link partner advertised link modes:  1000baseT/Full
+	Speed: 1000Mb/s
+	Duplex: Full
+"""
+
+IFCONFIG_MEDIA = """
+	media: autoselect (5000Base-T <full-duplex>)
+	status: active
+	supported media:
+		media autoselect
+		media 1000baseT mediaopt full-duplex
+		media 2500Base-T mediaopt full-duplex
+		media 5000Base-T mediaopt full-duplex
+		media 10Gbase-T mediaopt full-duplex
+"""
+
+
+def _tcp(mbps: float) -> dict:
+    return {"proto": "tcp", "bytes": mbps * 1_000_000 / 8, "seconds": 1.0}
+
+
+def test_ethtool_reports_nic_partner_and_negotiated_speed():
+    parsed = netspeed.parse_ethtool_link(ETHTOOL_2G5)
+    assert parsed["mbps"] == 1000
+    assert parsed["nic_mbps"] == 2500
+    assert parsed["partner_mbps"] == 1000
+    assert netspeed.parse_supported_media(IFCONFIG_MEDIA) == 10000
+
+
+def test_assessment_names_switch_cable_or_a_matching_link():
+    switch = netspeed.assess_path(
+        {"iface": "en14", "mbps": 5000, "nic_mbps": 10000},
+        {"iface": "enp44s0u2", "mbps": 1000, "nic_mbps": 2500, "partner_mbps": 1000},
+        [_tcp(940)],
+    )
+    assert "only advertises" in switch
+    assert "switch" in switch
+
+    cable = netspeed.assess_path(
+        {"iface": "en14", "mbps": 2500, "nic_mbps": 2500},
+        {"iface": "enp44s0u2", "mbps": 1000, "nic_mbps": 2500, "partner_mbps": 2500},
+        [_tcp(940)],
+    )
+    assert "cable" in cable
+    assert "CAT5" in cable
+
+    matched = netspeed.assess_path(
+        {"iface": "en14", "mbps": 5000, "nic_mbps": 10000},
+        {"iface": "enp44s0u2", "mbps": 2500, "nic_mbps": 2500, "partner_mbps": 2500},
+        [_tcp(2320)],
+    )
+    assert "expected range" in matched
+
+    slow = netspeed.assess_path(
+        {"iface": "en14", "mbps": 2500, "nic_mbps": 2500},
+        {"iface": "enp44s0u2", "mbps": 2500, "nic_mbps": 2500, "partner_mbps": 2500},
+        [_tcp(940)],
+    )
+    assert "closer to Gigabit" in slow
+
+
+def test_summary_lists_device_link_and_results():
+    local = {"iface": "en14", "mbps": 5000, "nic_mbps": 10000, "detail": "5000Base-T"}
+    remote = {"iface": "enp44s0u2", "mbps": 2500, "nic_mbps": 2500, "partner_mbps": 2500}
+    reports = [
+        {
+            "name": "192.168.15.57",
+            "local": local,
+            "remote": remote,
+            "results": ["TCP push:  2.32 Gbps    290 MB/s    256 MB in 0.88 s"],
+            "measurements": [_tcp(2320)],
+        },
+        {
+            "name": "workstation (172.25.250.10)",
+            "local": local,
+            "remote": {},
+            "results": ["FAILED: connection refused"],
+            "measurements": [],
+        },
+    ]
+    text = "\n".join(netspeed.format_summary(local, reports))
+    assert text.splitlines()[0] == "Summary"
+    assert "192.168.15.57" in text
+    assert "NIC: enp44s0u2  2.5 Gbps capable" in text
+    assert "Link: 2.5 Gbps negotiated" in text
+    assert "Partner: 2.5 Gbps advertised" in text
+    assert "TCP push:" in text
+    assert "expected range" in text
+    assert "workstation (172.25.250.10)" in text
+    assert "FAILED: connection refused" in text
+
+
+def test_report_file_is_the_neat_summary(tmp_path):
+    stamp = datetime(2026, 12, 17, 13, 49)
+    local = {"iface": "en14", "mbps": 5000, "nic_mbps": 10000, "detail": "5000Base-T"}
+    remote = {"iface": "enp44s0u2", "mbps": 2500, "nic_mbps": 2500, "partner_mbps": 2500}
+    reports = [
+        {
+            "name": "192.168.15.57",
+            "local": local,
+            "remote": remote,
+            "results": ["TCP push:  2.32 Gbps    290 MB/s    256 MB in 0.88 s"],
+            "measurements": [_tcp(2320)],
+        }
+    ]
+    body = netspeed.render_report(local, reports, stamp)
+    assert body.startswith("netspeed report\n2026-12-17 13:49")
+    assert "Report:" not in body
+    assert "NIC: en14  10 Gbps capable" in body
+    assert "Link: 5 Gbps negotiated (5000Base-T)" in body
+    assert "192.168.15.57" in body
+    assert "expected range" in body
+    path = tmp_path / "lab.txt"
+    netspeed.write_report(path, body)
+    assert path.read_text(encoding="utf-8") == body
+
+
+def test_report_path_uses_output_or_timestamp(tmp_path):
+    stamp = datetime(2026, 12, 17, 13, 36, 0)
+    chosen = netspeed.Settings(output=str(tmp_path / "mine.txt"))
+    assert netspeed.report_path(chosen, stamp) == tmp_path / "mine.txt"
+    folder = netspeed.Settings(output=str(tmp_path))
+    placed = netspeed.report_path(folder, stamp)
+    assert placed.parent == tmp_path
+    assert placed.name == "netspeed-20261217-133600.txt"
+    default = netspeed.report_path(netspeed.Settings(), stamp)
+    assert default.name == "netspeed-20261217-133600.txt"
 
 
 def test_link_speed_labels_and_expected_hint():
