@@ -1,0 +1,1971 @@
+#!/usr/bin/env python3
+"""Measure link speed and real TCP and UDP file-transfer throughput.
+
+The controller copies this file to each target and starts ``serve``.
+Run ``python3 netspeed.py --help`` for examples, the config file, and the
+expected-speed table.
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import ctypes
+import gc
+import glob
+import hmac
+import json
+import os
+import platform
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+
+DEFAULT_PORT = 18732
+DEFAULT_SIZE = 256_000_000
+DEFAULT_BANDWIDTH = 1_000_000_000
+UDP_MIN_DATAGRAM = 1472
+UDP_MAX_DATAGRAM = 8192
+UDP_TARGET_PPS = 20_000
+UDP_MAX_PPS = 34_000
+UDP_PACE_FRACTION = 0.90
+UDP_GRACE = 0.35
+TCP_CHUNK = 65536
+CONNECT_TIMEOUT = 15
+TRANSFER_TIMEOUT = 180
+UDP_MAGIC = b"NSP1"
+UDP_HDR = struct.Struct("!4sBBIQH")
+VIRT_DRIVERS = {
+    "virtio_net",
+    "vmxnet3",
+    "e1000",
+    "e1000e",
+    "hv_netvsc",
+    "xen_netfront",
+    "vif",
+}
+SIZE_SUFFIX = {
+    "": 1,
+    "B": 1,
+    "K": 1_000,
+    "KB": 1_000,
+    "M": 1_000_000,
+    "MB": 1_000_000,
+    "G": 1_000_000_000,
+    "GB": 1_000_000_000,
+    "KIB": 1024,
+    "MIB": 1024**2,
+    "GIB": 1024**3,
+}
+BIT_SUFFIX = {
+    "": 1,
+    "K": 1_000,
+    "KBPS": 1_000,
+    "M": 1_000_000,
+    "MBPS": 1_000_000,
+    "G": 1_000_000_000,
+    "GBPS": 1_000_000_000,
+}
+
+
+@dataclass(frozen=True)
+class SpeedRow:
+    mbps: int
+    name: str
+    link: str
+    wire: str
+    should: str
+    typical: str
+    typical_low: float
+
+
+EXPECTED = (
+    SpeedRow(100, "Fast Ethernet", "100 Mbps", "12.5 MB/s", "~95 Mbps", "11–12 MB/s", 11),
+    SpeedRow(1000, "Gigabit", "1 Gbps", "125 MB/s", "~940 Mbps", "112–118 MB/s", 112),
+    SpeedRow(2500, "2.5 Gigabit", "2.5 Gbps", "312.5 MB/s", "~2.35 Gbps", "280–295 MB/s", 280),
+    SpeedRow(5000, "5 Gigabit", "5 Gbps", "625 MB/s", "~4.7 Gbps", "560–590 MB/s", 560),
+    SpeedRow(10000, "10 Gigabit", "10 Gbps", "1.25 GB/s", "~9.4 Gbps", "1.10–1.18 GB/s", 1100),
+)
+
+
+class TransferError(Exception):
+    """A remote copy, connection, or transfer failed."""
+
+
+@dataclass
+class Settings:
+    user: str = "root"
+    key: str | None = None
+    strict_host_keys: bool = False
+    port: int = DEFAULT_PORT
+    size: int = DEFAULT_SIZE
+    seconds: float = 0
+    proto: str = "both"
+    direction: str = "both"
+    bandwidth: int | None = None
+    hosts: list[str] | None = None
+    connect_timeout: float = CONNECT_TIMEOUT
+    config_path: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.hosts is None:
+            self.hosts = []
+
+
+def die(message: str, code: int = 2) -> None:
+    print(message, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def row_for(mbps: int | None) -> SpeedRow | None:
+    if not mbps:
+        return None
+    for row in EXPECTED:
+        if row.mbps == int(mbps):
+            return row
+    return None
+
+
+def format_bitrate(bps: float) -> str:
+    if bps >= 1_000_000_000:
+        return f"{bps / 1_000_000_000:.2f} Gbps"
+    if bps >= 1_000_000:
+        mbps = bps / 1_000_000
+        if mbps >= 100:
+            return f"{mbps:.0f} Mbps"
+        return f"{mbps:.1f} Mbps"
+    return f"{bps / 1_000:.0f} Kbps"
+
+
+def format_byterate(byte_rate: float) -> str:
+    if byte_rate >= 1_000_000_000:
+        return f"{byte_rate / 1_000_000_000:.2f} GB/s"
+    if byte_rate >= 1_000_000:
+        mb = byte_rate / 1_000_000
+        if mb >= 100:
+            return f"{mb:.0f} MB/s"
+        return f"{mb:.1f} MB/s"
+    if byte_rate >= 1_000:
+        return f"{byte_rate / 1_000:.0f} KB/s"
+    return f"{byte_rate:.0f} B/s"
+
+
+def format_bytes(nbytes: float) -> str:
+    if nbytes >= 1_000_000_000:
+        text = f"{nbytes / 1_000_000_000:.2f}".rstrip("0").rstrip(".")
+        return f"{text} GB"
+    if nbytes >= 1_000_000:
+        if nbytes % 1_000_000 == 0:
+            return f"{int(nbytes / 1_000_000)} MB"
+        return f"{nbytes / 1_000_000:.2f} MB"
+    if nbytes >= 1_000:
+        if nbytes % 1_000 == 0:
+            return f"{int(nbytes / 1_000)} KB"
+        return f"{nbytes / 1_000:.2f} KB"
+    return f"{int(nbytes)} B"
+
+
+def format_link_mbps(mbps: int) -> str:
+    if mbps >= 1000:
+        gbps = mbps / 1000
+        if gbps == int(gbps):
+            text = str(int(gbps))
+        else:
+            text = f"{gbps:.2f}".rstrip("0").rstrip(".")
+        return f"{text} Gbps"
+    return f"{mbps} Mbps"
+
+
+def format_link(info: dict) -> str:
+    iface = info.get("iface") or "?"
+    detail = (info.get("detail") or "").strip()
+    mbps = info.get("mbps")
+    if mbps:
+        speed = format_link_mbps(int(mbps))
+        if detail:
+            return f"{iface}  {speed} ({detail})"
+        return f"{iface}  {speed}"
+    if detail:
+        return f"{iface}  {detail}"
+    return f"{iface}  unknown"
+
+
+def format_result(result: dict) -> str:
+    loss = float(result.get("loss_pct") or 0)
+    # A few percent of UDP loss is still a usable result. Reserve the
+    # incomplete marker for a transfer that dropped a large share of the file.
+    short = bool(result.get("incomplete")) and (result["proto"] == "tcp" or loss >= 10)
+    incomplete = " (incomplete file)" if short else ""
+    if result["proto"] == "tcp":
+        seconds = float(result["seconds"])
+        byte_rate = (result["bytes"] / seconds) if seconds > 0 else 0
+        return (
+            f"TCP {result['direction']}:  {format_bitrate(byte_rate * 8)}    "
+            f"{format_byterate(byte_rate)}    {format_bytes(result['bytes'])} "
+            f"in {seconds:.2f} s{incomplete}"
+        )
+    sent_seconds = float(result.get("sent_seconds") or 0)
+    recv_seconds = float(result.get("seconds") or 0)
+    if recv_seconds < 0.001:
+        recv_seconds = sent_seconds
+    sent_rate = (result["sent_bytes"] / sent_seconds) if sent_seconds > 0 else 0
+    recv_rate = (result["bytes"] / recv_seconds) if recv_seconds > 0 else 0
+    loss = float(result.get("loss_pct") or 0)
+    return (
+        f"UDP {result['direction']}:  sent {format_bitrate(sent_rate * 8)}, "
+        f"received {format_bitrate(recv_rate * 8)} ({format_byterate(recv_rate)}), "
+        f"loss {loss:.1f}%{incomplete}"
+    )
+
+
+def expected_hint(mbps: int | None) -> str | None:
+    row = row_for(mbps)
+    if row is None:
+        return None
+    return f"about {row.typical} for {row.name}"
+
+
+def slow_note(mbps: int | None, result: dict) -> str | None:
+    row = row_for(mbps)
+    seconds = float(result.get("seconds") or 0)
+    if row is None or seconds <= 0:
+        return None
+    byte_rate = result["bytes"] / seconds
+    if byte_rate >= 0.5 * row.typical_low * 1_000_000:
+        return None
+    return (
+        f"{result['proto'].upper()} {result['direction']} is well under the "
+        f"{row.typical} typical for {row.name}"
+    )
+
+
+def bottleneck_mbps(local: dict, remote: dict) -> int | None:
+    speeds = [value for value in (local.get("mbps"), remote.get("mbps")) if value]
+    if not speeds:
+        return None
+    return int(min(speeds))
+
+
+def loss_pct(sent: int, received: int) -> float:
+    if sent <= 0:
+        return 0.0
+    missing = max(0, sent - received)
+    return 100.0 * missing / sent
+
+
+def transfer_limits(settings: Settings) -> tuple[int, float]:
+    """Return (bytes, seconds). A positive duration overrides size."""
+    if settings.seconds > 0:
+        return 0, settings.seconds
+    return settings.size, 0
+
+
+def _parse_number(text: str, suffixes: dict[str, int], label: str) -> int:
+    raw = str(text).strip().replace("_", "")
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)([A-Za-z]+)?", raw)
+    if not match:
+        raise ValueError(f"invalid {label}: {text}")
+    suffix = (match.group(2) or "").upper()
+    if suffix not in suffixes:
+        raise ValueError(f"invalid {label}: {text}")
+    value = int(float(match.group(1)) * suffixes[suffix])
+    if value <= 0:
+        raise ValueError(f"invalid {label}: {text}")
+    return value
+
+
+def parse_size(text: str) -> int:
+    """Decimal byte count. 256M is 256,000,000 bytes."""
+    return _parse_number(text, SIZE_SUFFIX, "size")
+
+
+def parse_bandwidth(text: str) -> int:
+    """Decimal bit rate. 1G is 1,000,000,000 bits/s."""
+    return _parse_number(text, BIT_SUFFIX, "bandwidth")
+
+
+def parse_bool(value: str, name: str) -> bool:
+    text = str(value).strip().lower()
+    if text in {"1", "yes", "true", "on"}:
+        return True
+    if text in {"0", "no", "false", "off"}:
+        return False
+    raise ValueError(f"invalid {name}: {value} (use yes or no)")
+
+
+def check_choice(value: str, choices: tuple[str, ...], name: str) -> str:
+    text = str(value).strip().lower()
+    if text not in choices:
+        joined = ", ".join(choices)
+        raise ValueError(f"invalid {name}: {value} (use {joined})")
+    return text
+
+
+def expand_key(value: str, home: Path) -> str:
+    text = value.strip()
+    if text.startswith("~/"):
+        return str(Path(home) / text[2:])
+    return str(Path(text).expanduser())
+
+
+def split_hosts(text: str) -> list[str]:
+    return [part for part in text.replace(",", " ").split() if part]
+
+
+def interpret_speed(raw: str | None) -> int | None:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text or text.lower().startswith("unknown"):
+        return None
+    try:
+        value = int(float(text))
+    except ValueError:
+        return None
+    if value <= 0 or value >= 65535:
+        return None
+    return value
+
+
+def parse_ethtool_speed(text: str) -> int | None:
+    match = re.search(r"Speed:\s*(\d+)\s*Mb/s", text)
+    if not match:
+        return None
+    return interpret_speed(match.group(1))
+
+
+def parse_route_dev(text: str) -> str | None:
+    match = re.search(r"\bdev\s+(\S+)", text)
+    if not match:
+        return None
+    return match.group(1)
+
+
+def parse_darwin_iface(text: str) -> str | None:
+    for line in text.splitlines():
+        if "interface:" in line:
+            name = line.split(":", 1)[1].strip()
+            return name or None
+    return None
+
+
+def media_to_mbps(text: str) -> int | None:
+    gbase = re.search(r"(?i)(\d+(?:\.\d+)?)\s*gbase", text)
+    if gbase:
+        return int(float(gbase.group(1)) * 1000)
+    base = re.search(r"(?i)(\d+(?:\.\d+)?)\s*base", text)
+    if base:
+        return int(float(base.group(1)))
+    return None
+
+
+def parse_ifconfig_media(text: str) -> tuple[int | None, str | None]:
+    line = ""
+    for raw in text.splitlines():
+        if "media:" in raw:
+            line = raw.strip()
+            break
+    if not line:
+        return None, None
+    paren = re.search(r"\(([^)]+)\)", line)
+    blob = paren.group(1) if paren else line
+    mbps = media_to_mbps(blob)
+    token_match = re.search(r"(?i)(\d+(?:\.\d+)?\s*(?:g)?base[-a-z0-9]*)", blob)
+    token = token_match.group(1).replace(" ", "") if token_match else None
+    return mbps, token
+
+
+def resolve_speed(own: int | None, slaves: list[tuple[str, int]]) -> tuple[int | None, str | None]:
+    if own:
+        return own, None
+    known = [(name, speed) for name, speed in slaves if speed]
+    if not known:
+        return None, None
+    slowest = min(speed for _, speed in known)
+    names = ",".join(name for name, _ in known)
+    return slowest, f"bridge via {names}"
+
+
+def unknown_detail(driver: str | None, iface: str | None) -> str:
+    name = iface or ""
+    if driver in VIRT_DRIVERS or name.startswith(("vnet", "virbr", "tap", "tun", "veth")):
+        return "unknown (virtual NIC)"
+    return "unknown"
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+
+
+def _driver_name(iface: str) -> str | None:
+    link = Path(f"/sys/class/net/{iface}/device/driver")
+    try:
+        return link.resolve().name
+    except OSError:
+        return None
+
+
+def _run_text(argv: list[str]) -> str:
+    try:
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return proc.stdout or ""
+
+
+def detect_linux(peer: str | None) -> dict:
+    target = peer or "1.1.1.1"
+    iface = parse_route_dev(_run_text(["ip", "-o", "route", "get", target]))
+    if not iface:
+        return {"iface": None, "mbps": None, "detail": "unknown"}
+    own = interpret_speed(_read_text(Path(f"/sys/class/net/{iface}/speed")))
+    if own is None and shutil.which("ethtool"):
+        own = parse_ethtool_speed(_run_text(["ethtool", iface]))
+    slaves: list[tuple[str, int]] = []
+    brif = Path(f"/sys/class/net/{iface}/brif")
+    if brif.is_dir():
+        for slave in sorted(brif.iterdir()):
+            speed = interpret_speed(_read_text(Path(f"/sys/class/net/{slave.name}/speed")))
+            if speed:
+                slaves.append((slave.name, speed))
+    mbps, bridge_detail = resolve_speed(own, slaves)
+    if mbps:
+        detail = bridge_detail or ""
+    else:
+        detail = unknown_detail(_driver_name(iface), iface)
+    if _read_text(Path(f"/sys/class/net/{iface}/operstate")) == "down":
+        detail = f"{detail}, link down" if detail else "link down"
+    return {"iface": iface, "mbps": mbps, "detail": detail}
+
+
+def detect_darwin(peer: str | None) -> dict:
+    target = peer if peer else "default"
+    iface = parse_darwin_iface(_run_text(["route", "-n", "get", target]))
+    if not iface:
+        return {"iface": None, "mbps": None, "detail": "unknown"}
+    mbps, token = parse_ifconfig_media(_run_text(["ifconfig", iface]))
+    if mbps:
+        return {"iface": iface, "mbps": mbps, "detail": token or ""}
+    return {"iface": iface, "mbps": None, "detail": "unknown"}
+
+
+def detect_link(peer: str | None = None) -> dict:
+    system = platform.system()
+    try:
+        if system == "Linux":
+            return detect_linux(peer)
+        if system == "Darwin":
+            return detect_darwin(peer)
+    except Exception:
+        return {"iface": None, "mbps": None, "detail": "unknown"}
+    return {"iface": None, "mbps": None, "detail": "unknown"}
+
+
+def choose_bandwidth(local: dict, remote: dict, override: int | None) -> int:
+    if override:
+        return int(override)
+    mbps = bottleneck_mbps(local, remote)
+    if not mbps:
+        return DEFAULT_BANDWIDTH
+    return int(mbps) * 1_000_000
+
+
+def expected_table() -> str:
+    headers = ("NIC", "Link speed", "Wire capacity", "Should see", "Typical file transfer")
+    rows = [(row.name, row.link, row.wire, row.should, row.typical) for row in EXPECTED]
+    widths = [len(cell) for cell in headers]
+    for row in rows:
+        for index, cell in enumerate(row):
+            widths[index] = max(widths[index], len(cell))
+
+    def fmt(row: tuple[str, ...]) -> str:
+        return "  " + "  ".join(cell.ljust(widths[i]) for i, cell in enumerate(row)).rstrip()
+
+    lines = [fmt(headers), fmt(tuple("-" * width for width in widths))]
+    lines.extend(fmt(row) for row in rows)
+    return "\n".join(lines)
+
+
+def help_epilog() -> str:
+    table = expected_table()
+    return f"""
+examples:
+  python3 netspeed.py workstation servera
+  python3 netspeed.py --user root --key ~/.ssh/lab_ed25519 172.25.250.10
+  python3 netspeed.py --proto tcp --direction push --size 1G workstation
+  python3 netspeed.py --proto udp --time 10 --bandwidth 1G workstation
+  python3 netspeed.py
+
+config file (~/.config/network-tester/config or /etc/network-tester/config):
+  [ssh]
+  user = root
+  key = ~/.ssh/lab_ed25519
+  strict_host_keys = no
+
+  [test]
+  port = 18732
+  size = 256M
+  proto = both
+  direction = both
+
+Flags override the config file. strict_host_keys defaults to no, so rebuilt
+student VMs still connect: SSH does not read, write, or update host keys.
+Set strict_host_keys = yes for normal known_hosts checking.
+--strict-host-keys and --no-strict-host-keys override the file for one run.
+
+The SSH key must log in without a password prompt. If the key has a
+passphrase, load it into the agent first. With no key set, OpenSSH uses
+its default keys and agent. In the interactive prompt, Tab completes the
+key path and a leading ~ is expanded.
+
+expected speeds:
+{table}
+
+MB/s and GB/s are decimal: 1 MB/s = 1,000,000 bytes/s, and 1 Gbps of raw
+bits is 125 MB/s. Wire capacity is the link rate divided by 8. "Should see"
+is about 94.9% of the link rate, the TCP payload ceiling on a 1500-byte MTU.
+A quiet LAN with a large file lands near that line. A virtual NIC, a slow
+disk, or a busy CPU lands under the typical range. UDP is paced at about
+90% of the slower link so fragment headers fit on the wire, and each
+datagram grows up to 8192 bytes so one Python process can read the stream.
+On a 1500-byte path those datagrams are fragmented. A few percent loss can
+remain. Loss of most of the file means the receiver could not keep up.
+
+Size suffixes are decimal bytes (256M = 256,000,000 bytes). Bandwidth
+suffixes are decimal bits (1G = 1 Gbps). --time overrides --size.
+Targets are Linux. The controller runs on Linux or macOS.
+"""
+
+
+class WideFormatter(argparse.RawDescriptionHelpFormatter):
+    def __init__(self, prog: str) -> None:
+        super().__init__(prog, max_help_position=42, width=100)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="netspeed.py",
+        description="Measure link speed and real TCP and UDP file-transfer throughput.",
+        epilog=help_epilog(),
+        formatter_class=WideFormatter,
+    )
+    parser.add_argument("hosts", nargs="*", help="Target hosts or addresses")
+    parser.add_argument("--user", help="SSH user (default: root, or the config file)")
+    parser.add_argument("--key", help="SSH private key")
+    parser.add_argument("--config", help="Config file path")
+    parser.add_argument("--port", type=int, help=f"TCP and UDP port (default: {DEFAULT_PORT})")
+    parser.add_argument(
+        "--size",
+        help="Transfer size in decimal bytes (default: 256M). Ignored when --time is set",
+    )
+    parser.add_argument("--time", type=float, help="Seconds to transfer. Overrides --size")
+    parser.add_argument("--proto", choices=("tcp", "udp", "both"), help="Default: both")
+    parser.add_argument(
+        "--direction",
+        choices=("push", "pull", "both"),
+        help="push sends to the target, pull sends back. Default: both",
+    )
+    parser.add_argument(
+        "--bandwidth",
+        help="UDP send rate in bits/s, for example 1G. Default: detected link speed, else 1 Gbps",
+    )
+    parser.add_argument(
+        "--strict-host-keys",
+        action="store_const",
+        const=True,
+        dest="strict_host_keys",
+        help="Use normal known_hosts checking for this run",
+    )
+    parser.add_argument(
+        "--no-strict-host-keys",
+        action="store_const",
+        const=False,
+        dest="strict_host_keys",
+        help="Do not pin host keys for this run",
+    )
+    parser.add_argument(
+        "--connect-timeout",
+        type=float,
+        help=f"Seconds to wait for SSH and the listener (default: {CONNECT_TIMEOUT})",
+    )
+    parser.set_defaults(strict_host_keys=None)
+    return parser
+
+
+def find_config(explicit: str | None, home: Path, etc_dir: Path) -> Path | None:
+    if explicit:
+        path = Path(explicit).expanduser()
+        if not path.is_file():
+            raise ValueError(f"config file not found: {path}")
+        return path
+    candidates = (
+        Path(home) / ".config" / "network-tester" / "config",
+        Path(etc_dir) / "network-tester" / "config",
+    )
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def parse_config(path: Path, home: Path) -> dict:
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read(path, encoding="utf-8")
+    data: dict = {}
+    if parser.has_option("ssh", "user"):
+        data["user"] = parser.get("ssh", "user").strip()
+    if parser.has_option("ssh", "key"):
+        key = parser.get("ssh", "key").strip()
+        data["key"] = expand_key(key, home) if key else None
+    if parser.has_option("ssh", "strict_host_keys"):
+        data["strict_host_keys"] = parse_bool(
+            parser.get("ssh", "strict_host_keys"),
+            "strict_host_keys",
+        )
+    if parser.has_option("test", "port"):
+        try:
+            data["port"] = int(parser.get("test", "port").strip())
+        except ValueError as exc:
+            raise ValueError(f"invalid port in {path}") from exc
+    if parser.has_option("test", "size"):
+        data["size"] = parse_size(parser.get("test", "size"))
+    if parser.has_option("test", "proto"):
+        data["proto"] = check_choice(parser.get("test", "proto"), ("tcp", "udp", "both"), "proto")
+    if parser.has_option("test", "direction"):
+        data["direction"] = check_choice(
+            parser.get("test", "direction"),
+            ("push", "pull", "both"),
+            "direction",
+        )
+    if parser.has_option("test", "bandwidth"):
+        data["bandwidth"] = parse_bandwidth(parser.get("test", "bandwidth"))
+    return data
+
+
+def _pick(cli_value, config: dict, key: str, default):
+    if cli_value is not None:
+        return cli_value
+    if key in config:
+        return config[key]
+    return default
+
+
+def load_settings(argv: list[str], home: Path | None = None, etc_dir: Path | None = None) -> Settings:
+    args = build_parser().parse_args(argv)
+    home_path = Path(home) if home is not None else Path.home()
+    etc_path = Path(etc_dir) if etc_dir is not None else Path("/etc")
+    try:
+        config_path = find_config(args.config, home_path, etc_path)
+        config = parse_config(config_path, home_path) if config_path else {}
+        if args.time is not None and args.time < 0:
+            raise ValueError("--time must be >= 0")
+        key = _pick(expand_key(args.key, home_path) if args.key else None, config, "key", None)
+        settings = Settings(
+            user=_pick(args.user, config, "user", "root"),
+            key=key or None,
+            strict_host_keys=bool(_pick(args.strict_host_keys, config, "strict_host_keys", False)),
+            port=int(_pick(args.port, config, "port", DEFAULT_PORT)),
+            size=int(_pick(parse_size(args.size) if args.size else None, config, "size", DEFAULT_SIZE)),
+            seconds=float(args.time if args.time is not None else 0),
+            proto=_pick(args.proto, config, "proto", "both"),
+            direction=_pick(args.direction, config, "direction", "both"),
+            bandwidth=_pick(
+                parse_bandwidth(args.bandwidth) if args.bandwidth else None,
+                config,
+                "bandwidth",
+                None,
+            ),
+            hosts=list(args.hosts),
+            connect_timeout=float(
+                args.connect_timeout if args.connect_timeout is not None else CONNECT_TIMEOUT
+            ),
+            config_path=str(config_path) if config_path else None,
+        )
+    except ValueError as exc:
+        die(str(exc))
+    if settings.port < 1 or settings.port > 65535:
+        die(f"invalid port: {settings.port}")
+    if settings.connect_timeout <= 0:
+        die("--connect-timeout must be > 0")
+    return settings
+
+
+def ensure_key(settings: Settings) -> None:
+    if not settings.key:
+        return
+    settings.key = str(Path(settings.key).expanduser())
+    if not Path(settings.key).is_file():
+        die(f"SSH key not found: {settings.key}")
+
+
+def path_matches(text: str) -> list[str]:
+    """File-path completions for the interactive key prompt.
+
+    A typed ``~`` is kept in the result so the line still reads like a shell path.
+    """
+    typed = text or ""
+    expanded = os.path.expanduser(typed) if typed else ""
+    pattern = (glob.escape(expanded) if expanded else "") + "*"
+    home = os.path.expanduser("~")
+    matches: list[str] = []
+    for match in glob.glob(pattern):
+        display = match
+        if typed.startswith("~") and (match == home or match.startswith(home + os.sep)):
+            display = "~" + match[len(home) :]
+        if os.path.isdir(match) and not display.endswith(os.sep):
+            display += "/"
+        matches.append(display)
+    return sorted(set(matches))
+
+
+_complete_cache: dict = {"text": None, "matches": []}
+
+
+def complete_path(text: str, state: int) -> str | None:
+    if state == 0 or _complete_cache["text"] != text:
+        _complete_cache["text"] = text
+        _complete_cache["matches"] = path_matches(text)
+    matches = _complete_cache["matches"]
+    if state < len(matches):
+        return matches[state]
+    return None
+
+
+def enable_path_completion():
+    try:
+        import readline
+    except ImportError:
+        return None
+    try:
+        previous = (readline.get_completer(), readline.get_completer_delims())
+        readline.set_completer(complete_path)
+        readline.set_completer_delims("\n")
+        backend = getattr(readline, "backend", "")
+        if backend == "libedit" or "libedit" in (readline.__doc__ or ""):
+            readline.parse_and_bind("bind ^I rl_complete")
+        else:
+            readline.parse_and_bind("tab: complete")
+    except (OSError, AttributeError):
+        return None
+    return previous
+
+
+def restore_completion(previous) -> None:
+    if previous is None:
+        return
+    import readline
+
+    completer, delims = previous
+    readline.set_completer(completer)
+    readline.set_completer_delims(delims)
+
+
+def prompt_line(input_func, label: str, default: str) -> str:
+    suffix = f" [{default}]" if default != "" else ""
+    try:
+        raw = input_func(f"{label}{suffix}: ")
+    except EOFError:
+        die("input closed")
+    if raw is None:
+        return default
+    text = str(raw).strip()
+    return default if text == "" else text
+
+
+def prompt_key(default: str = "", input_func=input) -> str | None:
+    use_completion = input_func is input
+    previous = enable_path_completion() if use_completion else None
+    try:
+        raw = prompt_line(
+            input_func,
+            "SSH key path (Tab completes, empty for default keys)",
+            default,
+        )
+    finally:
+        if use_completion:
+            restore_completion(previous)
+    if not raw:
+        return None
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in {"'", '"'}:
+        raw = raw[1:-1].strip()
+    if not raw:
+        return None
+    return str(Path(raw).expanduser())
+
+
+def fill_interactive(settings: Settings, input_func) -> Settings:
+    hosts = prompt_line(input_func, "Hosts", "")
+    settings.hosts = split_hosts(hosts)
+    if not settings.hosts:
+        die("at least one host is required")
+    settings.user = prompt_line(input_func, "SSH user", settings.user)
+    settings.key = prompt_key(settings.key or "", input_func)
+    while True:
+        strict_default = "yes" if settings.strict_host_keys else "no"
+        raw = prompt_line(input_func, "Strict host keys (yes/no)", strict_default)
+        try:
+            settings.strict_host_keys = parse_bool(raw, "strict_host_keys")
+            break
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+    while True:
+        raw = prompt_line(input_func, "Protocol (tcp, udp, or both)", settings.proto)
+        try:
+            settings.proto = check_choice(raw, ("tcp", "udp", "both"), "proto")
+            break
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+    while True:
+        raw = prompt_line(input_func, "Direction (push, pull, or both)", settings.direction)
+        try:
+            settings.direction = check_choice(raw, ("push", "pull", "both"), "direction")
+            break
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+    while True:
+        raw = prompt_line(input_func, "Size (for example 256M)", format_bytes(settings.size).replace(" ", ""))
+        try:
+            settings.size = parse_size(raw)
+            break
+        except ValueError as exc:
+            print(exc, file=sys.stderr)
+    return settings
+
+
+def ssh_options(settings: Settings) -> list[str]:
+    options = [
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ConnectTimeout=10",
+    ]
+    if settings.strict_host_keys:
+        options += ["-o", "StrictHostKeyChecking=yes"]
+    else:
+        options += [
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "GlobalKnownHostsFile=/dev/null",
+            "-o",
+            "UpdateHostKeys=no",
+            "-o",
+            "LogLevel=ERROR",
+        ]
+    if settings.key:
+        options += ["-o", "IdentitiesOnly=yes", "-i", settings.key]
+    return options
+
+
+def ssh_command(settings: Settings, host: str, remote_command: str) -> list[str]:
+    return ["ssh", *ssh_options(settings), "-l", settings.user, host, remote_command]
+
+
+def scp_target(settings: Settings, host: str, path: str) -> str:
+    host_part = f"[{host}]" if ":" in host else host
+    return f"{settings.user}@{host_part}:{path}"
+
+
+def _check_token(token: str) -> str:
+    if not re.fullmatch(r"[0-9a-f]+", token or ""):
+        raise TransferError("invalid token")
+    return token
+
+
+def remote_paths(token: str) -> tuple[str, str, str]:
+    safe = _check_token(token)
+    return (
+        f"/tmp/netspeed-{safe}.py",
+        f"/tmp/netspeed-{safe}.log",
+        f"/tmp/netspeed-{safe}.pid",
+    )
+
+
+def remote_start_command(token: str, port: int) -> str:
+    script, log, pidfile = remote_paths(token)
+    return (
+        "if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi; "
+        f"nohup \"$PY\" {shlex.quote(script)} serve --port {int(port)} "
+        f"--token {shlex.quote(token)} </dev/null >{shlex.quote(log)} 2>&1 & "
+        f"echo $! > {shlex.quote(pidfile)}"
+    )
+
+
+def remote_cleanup_command(token: str) -> str:
+    script, log, pidfile = remote_paths(token)
+    quoted_pid = shlex.quote(pidfile)
+    return (
+        f"if [ -f {quoted_pid} ]; then "
+        f"nspid=$(cat {quoted_pid}); kill \"$nspid\" 2>/dev/null || true; "
+        "sleep 0.3; kill -9 \"$nspid\" 2>/dev/null || true; "
+        f"fi; rm -f {shlex.quote(script)} {shlex.quote(log)} {quoted_pid}"
+    )
+
+
+def run_command(argv: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        argv,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+        check=False,
+    )
+
+
+def ssh_exec(settings: Settings, host: str, command: str, timeout: float) -> subprocess.CompletedProcess[str]:
+    return run_command(ssh_command(settings, host, command), timeout)
+
+
+def copy_script(settings: Settings, host: str, token: str) -> None:
+    script, _log, _pid = remote_paths(token)
+    source = Path(__file__).resolve()
+    command = ["scp", "-q", *ssh_options(settings), str(source), scp_target(settings, host, script)]
+    proc = run_command(command, timeout=60)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise TransferError(detail or "scp failed")
+
+
+def start_remote(settings: Settings, host: str, token: str) -> None:
+    proc = ssh_exec(settings, host, remote_start_command(token, settings.port), timeout=30)
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        raise TransferError(detail or "failed to start the remote listener")
+
+
+def cleanup_remote(settings: Settings, host: str, token: str) -> None:
+    try:
+        ssh_exec(settings, host, remote_cleanup_command(token), timeout=20)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+
+
+def remote_log(settings: Settings, host: str, token: str) -> str:
+    _script, log, _pid = remote_paths(token)
+    try:
+        proc = ssh_exec(settings, host, f"tail -n 40 {shlex.quote(log)}", timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return (proc.stdout or "").strip()
+
+
+def token_ok(got: object, expected: str) -> bool:
+    if not isinstance(got, str):
+        return False
+    got_b = got.encode()
+    exp_b = expected.encode()
+    if len(got_b) != len(exp_b):
+        return False
+    return hmac.compare_digest(got_b, exp_b)
+
+
+class Wire:
+    def __init__(self, sock: socket.socket) -> None:
+        self.sock = sock
+        self.buf = b""
+
+    def send_json(self, obj: dict) -> None:
+        self.sock.sendall(json.dumps(obj).encode() + b"\n")
+
+    def read_json(self) -> dict:
+        while b"\n" not in self.buf:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("connection closed")
+            self.buf += chunk
+        line, self.buf = self.buf.split(b"\n", 1)
+        try:
+            value = json.loads(line.decode())
+        except json.JSONDecodeError as exc:
+            raise ConnectionError("invalid control message") from exc
+        if not isinstance(value, dict):
+            raise ConnectionError("invalid control message")
+        return value
+
+    def send_frame(self, payload: bytes) -> None:
+        self.sock.sendall(len(payload).to_bytes(4, "big") + payload)
+
+    def end_frames(self) -> None:
+        self.sock.sendall((0).to_bytes(4, "big"))
+
+    def read_exact(self, nbytes: int) -> bytes:
+        while len(self.buf) < nbytes:
+            chunk = self.sock.recv(65536)
+            if not chunk:
+                raise ConnectionError("connection closed")
+            self.buf += chunk
+        data = self.buf[:nbytes]
+        self.buf = self.buf[nbytes:]
+        return data
+
+    def read_frame(self) -> bytes:
+        length = int.from_bytes(self.read_exact(4), "big")
+        if length == 0:
+            return b""
+        if length > 1_048_576:
+            raise ConnectionError("frame too large")
+        return self.read_exact(length)
+
+
+def send_tcp_stream(wire: Wire, nbytes: int, seconds: float) -> tuple[int, float]:
+    block = b"\0" * TCP_CHUNK
+    sent = 0
+    start = time.perf_counter()
+    while True:
+        if seconds and time.perf_counter() - start >= seconds:
+            break
+        if nbytes and sent >= nbytes:
+            break
+        if not seconds and not nbytes:
+            break
+        count = TCP_CHUNK
+        if nbytes:
+            count = min(count, nbytes - sent)
+        wire.send_frame(block[:count])
+        sent += count
+    wire.end_frames()
+    return sent, time.perf_counter() - start
+
+
+def recv_tcp_file(wire: Wire, path: str) -> tuple[int, float]:
+    first = None
+    last = None
+    total = 0
+    with open(path, "wb") as handle:
+        while True:
+            frame = wire.read_frame()
+            if frame == b"":
+                break
+            now = time.perf_counter()
+            if first is None:
+                first = now
+            handle.write(frame)
+            total += len(frame)
+            last = time.perf_counter()
+    elapsed = 0.0 if first is None or last is None else last - first
+    return total, elapsed
+
+
+def build_udp(seq: int, offset: int, payload: bytes) -> bytes:
+    return UDP_HDR.pack(UDP_MAGIC, 1, 0, seq & 0xFFFFFFFF, offset, len(payload)) + payload
+
+
+def parse_udp(data: bytes):
+    if len(data) < UDP_HDR.size:
+        return None
+    magic, version, _flags, seq, offset, length = UDP_HDR.unpack_from(data)
+    if magic != UDP_MAGIC or version != 1:
+        return None
+    payload = data[UDP_HDR.size : UDP_HDR.size + length]
+    if len(payload) != length:
+        return None
+    return seq, offset, payload
+
+
+def udp_pace_bps(bandwidth: int) -> int:
+    """Payload bits per second to send.
+
+    Ninety percent of the link leaves room for fragment headers. The result
+    is also capped near 2.2 Gbps, which is about as fast as one Python
+    process can read 8192-byte datagrams without dropping most of them.
+    """
+    if bandwidth <= 0:
+        bandwidth = DEFAULT_BANDWIDTH
+    paced = int(bandwidth * UDP_PACE_FRACTION)
+    ceiling = UDP_MAX_PPS * UDP_MAX_DATAGRAM * 8
+    if paced < 1:
+        return ceiling
+    return min(paced, ceiling)
+
+
+def udp_datagram_size(bandwidth: int) -> int:
+    """File bytes per datagram. Grows with the pace, up to one Python-sized packet."""
+    paced = udp_pace_bps(bandwidth)
+    size = paced // (8 * UDP_TARGET_PPS)
+    if size < UDP_MIN_DATAGRAM:
+        return UDP_MIN_DATAGRAM
+    if size > UDP_MAX_DATAGRAM:
+        return UDP_MAX_DATAGRAM
+    return int(size)
+
+
+def _pace_until(next_time: float) -> float:
+    """Wait until next_time. A late schedule is dropped instead of sent as a burst."""
+    now = time.perf_counter()
+    if next_time > now:
+        delay = next_time - now
+        if delay > 0.002:
+            time.sleep(delay - 0.001)
+        while time.perf_counter() < next_time:
+            pass
+        return next_time
+    if now - next_time > 0.005:
+        return now
+    return next_time
+
+
+def send_udp_stream(sock: socket.socket, addr: tuple[str, int], nbytes: int, seconds: float, bandwidth: int):
+    pace = udp_pace_bps(bandwidth) if bandwidth > 0 else 0
+    chunk = udp_datagram_size(bandwidth if bandwidth > 0 else DEFAULT_BANDWIDTH)
+    packet = bytearray(UDP_HDR.size + chunk)
+    sent = 0
+    packets = 0
+    start = time.perf_counter()
+    next_time = start
+    pack = UDP_HDR.pack_into
+    sendto = sock.sendto
+    gc_was_on = gc.isenabled()
+    gc.disable()
+    try:
+        while True:
+            now = time.perf_counter()
+            if seconds and now - start >= seconds:
+                break
+            if nbytes and sent >= nbytes:
+                break
+            if not seconds and not nbytes:
+                break
+            count = chunk
+            if nbytes:
+                count = min(count, nbytes - sent)
+            pack(packet, 0, UDP_MAGIC, 1, 0, packets & 0xFFFFFFFF, sent, count)
+            if count == chunk:
+                sendto(packet, addr)
+            else:
+                sendto(packet[: UDP_HDR.size + count], addr)
+            sent += count
+            packets += 1
+            if pace > 0:
+                next_time += (count * 8) / pace
+                next_time = _pace_until(next_time)
+    finally:
+        if gc_was_on:
+            gc.enable()
+    return sent, packets, time.perf_counter() - start
+
+
+def udp_collect(
+    sock: socket.socket,
+    stop: threading.Event,
+    stats: dict,
+    path: str,
+    expected: int = 0,
+) -> None:
+    """Read datagrams into a file image.
+
+    The copy is a memmove into a preallocated buffer. A per-packet Python
+    bytes object and a file write at 1400 bytes were too slow to sink a
+    multi-gigabit stream, so the kernel dropped the rest.
+    """
+    chunk = 8 * 1024 * 1024
+    parts: list[bytearray] = [bytearray(expected)] if expected > 0 else []
+    pins: list[ctypes.Array] = []
+    addrs: list[int] = []
+
+    def pin_new(part: bytearray) -> None:
+        pin = ctypes.c_char.from_buffer(part)
+        pins.append(pin)
+        addrs.append(ctypes.addressof(pin))
+
+    for part in parts:
+        pin_new(part)
+    bitmap = bytearray((max(expected, 1) // UDP_MIN_DATAGRAM) + 8)
+    buf = bytearray(65535)
+    src = ctypes.addressof(ctypes.c_char.from_buffer(buf))
+    hdr = UDP_HDR.size
+    unpack = UDP_HDR.unpack_from
+    recv = sock.recvfrom_into
+    memmove = ctypes.memmove
+    first = None
+    last = None
+    total = 0
+    packets = 0
+    max_end = 0
+    sock.settimeout(0.2)
+
+    def take(n: int) -> None:
+        nonlocal first, last, total, packets, max_end
+        if n < hdr:
+            return
+        magic, version, _flags, seq, offset, length = unpack(buf)
+        if (
+            magic != UDP_MAGIC
+            or version != 1
+            or length <= 0
+            or offset < 0
+            or hdr + length > n
+        ):
+            return
+        end = offset + length
+        if expected and end > expected:
+            return
+        index = seq >> 3
+        if index >= len(bitmap):
+            bitmap.extend(b"\0" * (index + 1 - len(bitmap)))
+        mask = 1 << (seq & 7)
+        if bitmap[index] & mask:
+            return
+        bitmap[index] |= mask
+        if not expected:
+            while len(parts) * chunk < end:
+                part = bytearray(chunk)
+                parts.append(part)
+                pin_new(part)
+            copied = 0
+            while copied < length:
+                pos = offset + copied
+                which = pos // chunk
+                inner = pos % chunk
+                take_n = min(length - copied, chunk - inner)
+                memmove(addrs[which] + inner, src + hdr + copied, take_n)
+                copied += take_n
+        else:
+            memmove(addrs[0] + offset, src + hdr, length)
+        now = time.perf_counter()
+        if first is None:
+            first = now
+        last = now
+        total += length
+        packets += 1
+        if end > max_end:
+            max_end = end
+
+    gc_was_on = gc.isenabled()
+    gc.disable()
+    try:
+        while not stop.is_set():
+            try:
+                rec = recv(buf)
+            except (socket.timeout, TimeoutError):
+                continue
+            except OSError:
+                break
+            take(rec[0])
+        deadline = time.perf_counter() + UDP_GRACE
+        while time.perf_counter() < deadline:
+            try:
+                rec = recv(buf)
+            except (socket.timeout, TimeoutError):
+                continue
+            except OSError:
+                break
+            take(rec[0])
+    finally:
+        if gc_was_on:
+            gc.enable()
+    with open(path, "wb") as handle:
+        if expected > 0 and parts:
+            handle.write(parts[0])
+        else:
+            remaining = max_end
+            for part in parts:
+                if remaining <= 0:
+                    break
+                handle.write(part if remaining >= len(part) else part[:remaining])
+                remaining -= len(part)
+    stats["bytes"] = total
+    stats["packets"] = packets
+    stats["seconds"] = 0.0 if first is None or last is None else last - first
+
+
+def _temp_path() -> str:
+    handle = tempfile.NamedTemporaryFile(prefix="netspeed-", dir=tempfile.gettempdir(), delete=False)
+    try:
+        return handle.name
+    finally:
+        handle.close()
+
+
+def _unlink(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError:
+        return
+
+
+def parse_ssh_server_ip(connection: str | None) -> str | None:
+    parts = (connection or "").split()
+    if len(parts) >= 3 and parts[2]:
+        return parts[2]
+    return None
+
+
+def parse_iface_for_ip(text: str, ip: str) -> str | None:
+    needle = f"inet {ip}/"
+    for line in text.splitlines():
+        if needle not in line:
+            continue
+        match = re.match(r"^\s*\d+:\s+(\S+)", line)
+        if match:
+            return match.group(1)
+    return None
+
+
+def firewall_zone_for_ssh() -> str | None:
+    """Zone of the interface that accepted this SSH session.
+
+    firewall-cmd --add-port with no zone updates the default zone. On a
+    foundation host that default is often trusted, while the NIC facing the
+    laptop is in the external zone, so the test port stays closed.
+    """
+    server_ip = parse_ssh_server_ip(os.environ.get("SSH_CONNECTION"))
+    if not server_ip or shutil.which("firewall-cmd") is None or shutil.which("ip") is None:
+        return None
+    iface = parse_iface_for_ip(_run_text(["ip", "-o", "-4", "addr", "show"]), server_ip)
+    if not iface:
+        return None
+    proc = subprocess.run(
+        ["firewall-cmd", f"--get-zone-of-interface={iface}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    zone = (proc.stdout or "").strip()
+    return zone or None
+
+
+def firewall_port_args(port: int, proto: str, zone: str | None, remove: bool = False) -> list[str]:
+    action = "--remove-port" if remove else "--add-port"
+    command = ["firewall-cmd"]
+    if zone:
+        command.extend(["--zone", zone])
+    command.extend([action, f"{port}/{proto}"])
+    return command
+
+
+def firewall_add(port: int, zone: str | None = None) -> list[str]:
+    if shutil.which("firewall-cmd") is None:
+        return []
+    state = subprocess.run(["firewall-cmd", "--state"], capture_output=True, text=True, check=False)
+    if state.returncode != 0:
+        detail = (state.stderr or state.stdout or "").strip()
+        if detail and "not running" not in detail.lower():
+            print(f"firewall-cmd --state: {detail}", file=sys.stderr)
+        return []
+    opened = []
+    for proto in ("tcp", "udp"):
+        proc = subprocess.run(
+            firewall_port_args(port, proto, zone),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            opened.append(proto)
+            continue
+        detail = (proc.stderr or proc.stdout or "").strip()
+        where = f" zone {zone}" if zone else ""
+        print(f"firewall-cmd --add-port {port}/{proto}{where} failed: {detail}", file=sys.stderr)
+    if opened:
+        where = zone or "default"
+        print(
+            f"firewalld: opened {port}/tcp and {port}/udp on zone {where}",
+            file=sys.stderr,
+        )
+    return opened
+
+
+def firewall_remove(port: int, opened: list[str], zone: str | None = None) -> None:
+    for proto in opened:
+        subprocess.run(
+            firewall_port_args(port, proto, zone, remove=True),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+
+_UDP_SYSCTL = (
+    ("/proc/sys/net/core/rmem_max", 16 * 1024 * 1024),
+    ("/proc/sys/net/core/wmem_max", 16 * 1024 * 1024),
+    ("/proc/sys/net/ipv4/ipfrag_high_thresh", 16 * 1024 * 1024),
+)
+
+
+def raise_udp_limits() -> list[tuple[str, str]]:
+    """Raise Linux UDP buffers for this process, and return the old values."""
+    saved: list[tuple[str, str]] = []
+    for path, minimum in _UDP_SYSCTL:
+        try:
+            with open(path) as handle:
+                current = handle.read().strip()
+            if int(current) >= minimum:
+                continue
+            with open(path, "w") as handle:
+                handle.write(str(minimum))
+            saved.append((path, current))
+        except (OSError, ValueError):
+            continue
+    return saved
+
+
+def restore_udp_limits(saved: list[tuple[str, str]]) -> None:
+    for path, current in saved:
+        try:
+            with open(path, "w") as handle:
+                handle.write(current)
+        except OSError:
+            continue
+
+
+def _tune_udp(sock: socket.socket) -> None:
+    for option in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, option, 7 * 1024 * 1024)
+        except OSError:
+            continue
+
+
+class Session:
+    def __init__(self, sock: socket.socket, host: str, port: int) -> None:
+        self.sock = sock
+        self.wire = Wire(sock)
+        self.host = host
+        self.port = port
+
+    @classmethod
+    def connect(cls, host: str, port: int, timeout: float) -> "Session":
+        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            sock.settimeout(timeout)
+            sock.connect((host, port))
+            sock.settimeout(TRANSFER_TIMEOUT)
+        except Exception:
+            sock.close()
+            raise
+        return cls(sock, host, port)
+
+    def close(self) -> None:
+        try:
+            self.sock.close()
+        except OSError:
+            return
+
+    def hello(self, token: str) -> dict:
+        self.wire.send_json({"cmd": "hello", "token": token})
+        reply = self.wire.read_json()
+        if not reply.get("ok"):
+            raise TransferError(str(reply.get("error") or "remote rejected the token"))
+        link = reply.get("link") or {}
+        if not isinstance(link, dict):
+            return {}
+        return link
+
+    def bye(self) -> None:
+        self.wire.send_json({"cmd": "bye"})
+        self.wire.read_json()
+
+    def transfer(self, proto: str, direction: str, nbytes: int, seconds: float, bandwidth: int) -> dict:
+        if nbytes <= 0 and seconds <= 0:
+            raise TransferError("set a size or a time")
+        if proto == "tcp" and direction == "push":
+            return self._tcp_push(nbytes, seconds)
+        if proto == "tcp" and direction == "pull":
+            return self._tcp_pull(nbytes, seconds)
+        if proto == "udp" and direction == "push":
+            return self._udp_push(nbytes, seconds, bandwidth)
+        if proto == "udp" and direction == "pull":
+            return self._udp_pull(nbytes, seconds, bandwidth)
+        raise TransferError(f"unsupported test {proto} {direction}")
+
+    def _tcp_push(self, nbytes: int, seconds: float) -> dict:
+        self.wire.send_json(
+            {"cmd": "start", "proto": "tcp", "direction": "push", "bytes": nbytes, "seconds": seconds}
+        )
+        self._require_ok(self.wire.read_json())
+        send_tcp_stream(self.wire, nbytes, seconds)
+        result = self._require_ok(self.wire.read_json())
+        received = int(result.get("bytes") or 0)
+        elapsed = float(result.get("seconds") or 0)
+        return self._result("tcp", "push", received, elapsed, received, elapsed, 0, False)
+
+    def _tcp_pull(self, nbytes: int, seconds: float) -> dict:
+        self.wire.send_json(
+            {"cmd": "start", "proto": "tcp", "direction": "pull", "bytes": nbytes, "seconds": seconds}
+        )
+        self._require_ok(self.wire.read_json())
+        path = _temp_path()
+        try:
+            received, elapsed = recv_tcp_file(self.wire, path)
+        finally:
+            _unlink(path)
+        self._require_ok(self.wire.read_json())
+        return self._result("tcp", "pull", received, elapsed, received, elapsed, 0, False)
+
+    def _udp_push(self, nbytes: int, seconds: float, bandwidth: int) -> dict:
+        self.wire.send_json(
+            {
+                "cmd": "start",
+                "proto": "udp",
+                "direction": "push",
+                "bytes": nbytes,
+                "seconds": seconds,
+                "bandwidth": bandwidth,
+            }
+        )
+        self._require_ok(self.wire.read_json())
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            _tune_udp(sock)
+            sent, packets, elapsed = send_udp_stream(
+                sock, (self.host, self.port), nbytes, seconds, bandwidth
+            )
+        finally:
+            sock.close()
+        time.sleep(UDP_GRACE)
+        self.wire.send_json(
+            {"cmd": "udp-done", "sent_bytes": sent, "sent_packets": packets, "sent_seconds": elapsed}
+        )
+        result = self._require_ok(self.wire.read_json())
+        received = int(result.get("bytes") or 0)
+        recv_packets = int(result.get("packets") or 0)
+        return self._result(
+            "udp",
+            "push",
+            received,
+            float(result.get("seconds") or 0),
+            sent,
+            elapsed,
+            loss_pct(packets, recv_packets),
+            received < sent,
+        )
+
+    def _udp_pull(self, nbytes: int, seconds: float, bandwidth: int) -> dict:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        path = _temp_path()
+        stop = threading.Event()
+        stats = {"bytes": 0, "packets": 0, "seconds": 0.0}
+        thread: threading.Thread | None = None
+        try:
+            sock.bind(("0.0.0.0", 0))
+            _tune_udp(sock)
+            udp_port = sock.getsockname()[1]
+            thread = threading.Thread(
+                target=udp_collect, args=(sock, stop, stats, path, nbytes), daemon=True
+            )
+            thread.start()
+            self.wire.send_json(
+                {
+                    "cmd": "start",
+                    "proto": "udp",
+                    "direction": "pull",
+                    "bytes": nbytes,
+                    "seconds": seconds,
+                    "bandwidth": bandwidth,
+                    "udp_port": udp_port,
+                }
+            )
+            self._require_ok(self.wire.read_json())
+            result = self._require_ok(self.wire.read_json())
+            time.sleep(UDP_GRACE)
+        finally:
+            stop.set()
+            if thread is not None:
+                thread.join(timeout=5)
+            sock.close()
+            _unlink(path)
+        sent = int(result.get("sent_bytes") or 0)
+        sent_packets = int(result.get("sent_packets") or 0)
+        received = int(stats["bytes"])
+        return self._result(
+            "udp",
+            "pull",
+            received,
+            float(stats["seconds"]),
+            sent,
+            float(result.get("sent_seconds") or 0),
+            loss_pct(sent_packets, int(stats["packets"])),
+            received < sent,
+        )
+
+    def _require_ok(self, message: dict) -> dict:
+        if not message.get("ok"):
+            raise TransferError(str(message.get("error") or "remote rejected the test"))
+        return message
+
+    def _result(
+        self,
+        proto: str,
+        direction: str,
+        received: int,
+        seconds: float,
+        sent: int,
+        sent_seconds: float,
+        loss: float,
+        incomplete: bool,
+    ) -> dict:
+        return {
+            "ok": True,
+            "proto": proto,
+            "direction": direction,
+            "bytes": received,
+            "seconds": seconds,
+            "sent_bytes": sent,
+            "sent_seconds": sent_seconds,
+            "loss_pct": loss,
+            "incomplete": incomplete,
+        }
+
+
+def tcp_push_server(wire: Wire) -> None:
+    path = _temp_path()
+    wire.send_json({"ok": True})
+    try:
+        total, elapsed = recv_tcp_file(wire, path)
+    finally:
+        _unlink(path)
+    wire.send_json({"ok": True, "bytes": total, "seconds": elapsed, "incomplete": False})
+
+
+def tcp_pull_server(wire: Wire, nbytes: int, seconds: float) -> None:
+    wire.send_json({"ok": True})
+    sent, elapsed = send_tcp_stream(wire, nbytes, seconds)
+    wire.send_json({"ok": True, "bytes": sent, "seconds": elapsed, "incomplete": False})
+
+
+def udp_push_server(wire: Wire, udp: socket.socket, nbytes: int) -> None:
+    path = _temp_path()
+    stop = threading.Event()
+    stats = {"bytes": 0, "packets": 0, "seconds": 0.0}
+    thread = threading.Thread(
+        target=udp_collect, args=(udp, stop, stats, path, nbytes), daemon=True
+    )
+    thread.start()
+    wire.send_json({"ok": True})
+    try:
+        done = wire.read_json()
+        if done.get("cmd") != "udp-done":
+            raise TransferError("expected udp-done")
+    finally:
+        stop.set()
+        thread.join(timeout=5)
+        _unlink(path)
+    sent = int(done.get("sent_bytes") or 0)
+    wire.send_json(
+        {
+            "ok": True,
+            "bytes": int(stats["bytes"]),
+            "packets": int(stats["packets"]),
+            "seconds": float(stats["seconds"]),
+            "incomplete": int(stats["bytes"]) < sent,
+        }
+    )
+
+
+def udp_pull_server(
+    wire: Wire,
+    udp: socket.socket,
+    peer_ip: str,
+    udp_port: int,
+    nbytes: int,
+    seconds: float,
+    bandwidth: int,
+) -> None:
+    wire.send_json({"ok": True})
+    sent, packets, elapsed = send_udp_stream(udp, (peer_ip, udp_port), nbytes, seconds, bandwidth)
+    wire.send_json(
+        {
+            "ok": True,
+            "sent_bytes": sent,
+            "sent_packets": packets,
+            "sent_seconds": elapsed,
+        }
+    )
+
+
+def handle_session(wire: Wire, udp: socket.socket, token: str, peer_ip: str) -> None:
+    hello = wire.read_json()
+    if hello.get("cmd") != "hello" or not token_ok(hello.get("token"), token):
+        wire.send_json({"ok": False, "error": "bad token"})
+        return
+    wire.send_json({"ok": True, "link": detect_link(peer_ip)})
+    while True:
+        message = wire.read_json()
+        command = message.get("cmd")
+        if command == "bye":
+            wire.send_json({"ok": True})
+            return
+        if command != "start":
+            wire.send_json({"ok": False, "error": "unknown command"})
+            return
+        proto = message.get("proto")
+        direction = message.get("direction")
+        nbytes = int(message.get("bytes") or 0)
+        seconds = float(message.get("seconds") or 0)
+        bandwidth = int(message.get("bandwidth") or 0)
+        if proto == "tcp" and direction == "push":
+            tcp_push_server(wire)
+        elif proto == "tcp" and direction == "pull":
+            tcp_pull_server(wire, nbytes, seconds)
+        elif proto == "udp" and direction == "push":
+            udp_push_server(wire, udp, nbytes)
+        elif proto == "udp" and direction == "pull":
+            udp_pull_server(
+                wire,
+                udp,
+                peer_ip,
+                int(message.get("udp_port") or 0),
+                nbytes,
+                seconds,
+                bandwidth,
+            )
+        else:
+            wire.send_json({"ok": False, "error": "unsupported test"})
+            return
+
+
+def serve(
+    host: str = "0.0.0.0",
+    port: int = DEFAULT_PORT,
+    token: str = "",
+    idle: float = 120,
+    manage_firewall: bool = True,
+    ready: threading.Event | None = None,
+    holder: dict | None = None,
+    install_signal: bool = False,
+) -> None:
+    if not token:
+        die("serve requires a token")
+    opened: list[str] = []
+    zone: str | None = None
+    tcp: socket.socket | None = None
+    udp: socket.socket | None = None
+    actual = port
+    saved_limits: list[tuple[str, str]] = []
+    try:
+        saved_limits = raise_udp_limits()
+        if manage_firewall:
+            zone = firewall_zone_for_ssh()
+            opened = firewall_add(port, zone)
+        tcp = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        tcp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        tcp.bind((host, port))
+        tcp.listen(1)
+        tcp.settimeout(max(idle, 0.1))
+        actual = tcp.getsockname()[1]
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        udp.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        _tune_udp(udp)
+        udp.bind((host, actual))
+        if holder is not None:
+            holder["port"] = actual
+        active: dict[str, socket.socket | None] = {"conn": None}
+        if install_signal:
+            def on_term(_signum, _frame) -> None:
+                for sock in (active.get("conn"), tcp, udp):
+                    if sock is not None:
+                        try:
+                            sock.close()
+                        except OSError:
+                            pass
+
+            signal.signal(signal.SIGTERM, on_term)
+        if ready is not None:
+            ready.set()
+        try:
+            conn, addr = tcp.accept()
+        except (socket.timeout, TimeoutError, OSError):
+            return
+        active["conn"] = conn
+        try:
+            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            conn.settimeout(TRANSFER_TIMEOUT)
+            handle_session(Wire(conn), udp, token, addr[0])
+        finally:
+            conn.close()
+    finally:
+        if ready is not None and not ready.is_set():
+            ready.set()
+        if tcp is not None:
+            try:
+                tcp.close()
+            except OSError:
+                pass
+        if udp is not None:
+            try:
+                udp.close()
+            except OSError:
+                pass
+        if opened:
+            firewall_remove(port or actual, opened, zone)
+        if saved_limits:
+            restore_udp_limits(saved_limits)
+
+
+def wait_session(host: str, port: int, token: str, timeout: float) -> tuple[Session, dict]:
+    deadline = time.perf_counter() + timeout
+    last = "connection refused"
+    while time.perf_counter() < deadline:
+        remaining = max(0.2, deadline - time.perf_counter())
+        try:
+            session = Session.connect(host, port, timeout=min(5, remaining))
+        except OSError as exc:
+            last = str(exc)
+            time.sleep(0.2)
+            continue
+        try:
+            link = session.hello(token)
+            return session, link
+        except Exception as exc:
+            last = str(exc)
+            session.close()
+            time.sleep(0.2)
+    raise TransferError(f"server did not accept a connection: {last}")
+
+
+def display_name(host: str) -> str:
+    try:
+        ip = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_STREAM)[0][4][0]
+    except socket.gaierror:
+        return host
+    if ip == host:
+        return host
+    return f"{host} ({ip})"
+
+
+def _indent(text: str) -> str:
+    return "\n".join(f"    {line}" for line in text.splitlines())
+
+
+def expand_mode(value: str, choices: tuple[str, ...]) -> list[str]:
+    if value == "both":
+        return list(choices)
+    return [value]
+
+
+def run_host(settings: Settings, host: str, local: dict) -> bool:
+    token = secrets.token_hex(16)
+    print(display_name(host))
+    copied = False
+    session: Session | None = None
+    ok = True
+    try:
+        copy_script(settings, host, token)
+        copied = True
+        start_remote(settings, host, token)
+        session, remote_link = wait_session(host, settings.port, token, settings.connect_timeout)
+        print(f"  Link: {format_link(remote_link)}")
+        mbps = bottleneck_mbps(local, remote_link)
+        hint = expected_hint(mbps)
+        if hint:
+            print(f"  Expected: {hint}")
+        bandwidth = choose_bandwidth(local, remote_link, settings.bandwidth)
+        nbytes, seconds = transfer_limits(settings)
+        for proto in expand_mode(settings.proto, ("tcp", "udp")):
+            for direction in expand_mode(settings.direction, ("push", "pull")):
+                label = f"{proto} {direction}"
+                print(f"{host}: {label}...", file=sys.stderr, flush=True)
+                try:
+                    result = session.transfer(proto, direction, nbytes, seconds, bandwidth)
+                except Exception as exc:
+                    ok = False
+                    print(f"  {label}: FAILED: {exc}")
+                    break
+                print(f"  {format_result(result)}")
+                note = slow_note(mbps, result)
+                if note:
+                    print(f"  note: {note}")
+            if not ok:
+                break
+    except Exception as exc:
+        ok = False
+        log = remote_log(settings, host, token) if copied else ""
+        message = str(exc)
+        if log:
+            message = f"{message}\n  remote log:\n{_indent(log)}"
+        print(f"  FAILED: {message}")
+    finally:
+        if session is not None:
+            try:
+                session.bye()
+            except Exception:
+                pass
+            session.close()
+        if copied:
+            cleanup_remote(settings, host, token)
+    return ok
+
+
+def run_controller(settings: Settings) -> int:
+    local = detect_link(settings.hosts[0] if settings.hosts else None)
+    print(f"Local: {format_link(local)}")
+    print()
+    failed = 0
+    for host in settings.hosts or []:
+        if not run_host(settings, host, local):
+            failed += 1
+        print()
+    return 1 if failed else 0
+
+
+def main_serve(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="netspeed.py serve")
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--token", required=True)
+    parser.add_argument("--idle", type=float, default=120)
+    parser.add_argument("--bind", default="0.0.0.0")
+    args = parser.parse_args(argv)
+    if args.port < 1 or args.port > 65535:
+        die(f"invalid port: {args.port}")
+    serve(
+        host=args.bind,
+        port=args.port,
+        token=args.token,
+        idle=args.idle,
+        manage_firewall=True,
+        install_signal=True,
+    )
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    if platform.system() == "Windows":
+        die("Windows is not supported yet. Run this on Linux or macOS.")
+    args = list(sys.argv[1:] if argv is None else argv)
+    if args and args[0] == "serve":
+        return main_serve(args[1:])
+    settings = load_settings(args)
+    if not settings.hosts:
+        if sys.stdin.isatty():
+            settings = fill_interactive(settings, input)
+        else:
+            die("at least one host is required (run with no arguments in a terminal for prompts)")
+    ensure_key(settings)
+    return run_controller(settings)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except KeyboardInterrupt:
+        print("\ninterrupted", file=sys.stderr)
+        raise SystemExit(130)

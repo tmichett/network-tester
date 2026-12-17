@@ -1,2 +1,37 @@
 # network-tester
-Network Speed Tester
+
+`netspeed.py` measures the negotiated link speed and a real file transfer between this machine and one or more Linux hosts. It reports both the line rate (Mbps or Gbps) and the file rate (MB/s or GB/s).
+
+The controller copies itself to each host over SSH, starts a short-lived listener, and removes the copy when the test finishes. TCP writes a temporary file on the receiver. UDP sends that file as datagrams and reports loss. Hosts are tested one at a time.
+
+```bash
+python3 netspeed.py --help
+```
+
+On foundation0, with keys already loaded:
+
+```bash
+python3 netspeed.py workstation servera
+```
+
+From a Mac, pass the SSH user and key, or put them in the config file:
+
+```bash
+python3 netspeed.py --user root --key ~/.ssh/lab_ed25519 172.25.250.10
+```
+
+```bash
+mkdir -p ~/.config/network-tester
+cp config.example.ini ~/.config/network-tester/config
+```
+
+`strict_host_keys` defaults to `no`, so a rebuilt student VM does not fail on a changed host key. Set it to `yes` in the config file, or pass `--strict-host-keys`, when you want normal `known_hosts` checking.
+
+With no hosts, in a terminal, the script prompts for the hosts, user, key, host-key mode, protocol, direction, and size.
+
+Targets need Python 3 and SSH. The controller runs on Linux or macOS. Development tests use uv:
+
+```bash
+uv sync --group dev
+uv run pytest
+```

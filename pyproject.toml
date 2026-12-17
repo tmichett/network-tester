@@ -1,0 +1,16 @@
+[project]
+name = "network-tester"
+version = "0.1.0"
+description = "Measure link speed and real TCP/UDP file-transfer throughput."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = []
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.4.2",
+]
