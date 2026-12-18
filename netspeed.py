@@ -36,6 +36,13 @@ from pathlib import Path
 DEFAULT_PORT = 18732
 DEFAULT_SIZE = 256_000_000
 DEFAULT_BANDWIDTH = 1_000_000_000
+MCAST_DEFAULT_ADDR = "232.168.1.1"
+MCAST_DEFAULT_PORT = 9900
+MCAST_DEFAULT_INTERFACE = "br0"
+MCAST_DEFAULT_BITRATE = "800m"
+MCAST_DEFAULT_BLOCKSIZE = 1456
+MCAST_RECEIVER_WAIT = 3
+MCAST_START_TIMEOUT = 15
 UDP_MIN_DATAGRAM = 1472
 UDP_MAX_DATAGRAM = 8192
 UDP_TARGET_PPS = 20_000
@@ -104,6 +111,22 @@ class TransferError(Exception):
     """A remote copy, connection, or transfer failed."""
 
 
+@dataclass(frozen=True)
+class McastSettings:
+    """udpcast parameters aligned with UCF udp_pushcourse (distinct port base by default)."""
+
+    addr: str = MCAST_DEFAULT_ADDR
+    port: int = MCAST_DEFAULT_PORT
+    interface: str = MCAST_DEFAULT_INTERFACE
+    max_bitrate: str = MCAST_DEFAULT_BITRATE
+    blocksize: int = MCAST_DEFAULT_BLOCKSIZE
+    ttl: int = 1
+    max_wait: int = 60
+    receiver_buf: int = 33_554_432
+    sender_buf: int = 16_777_216
+    full_duplex: bool = True
+
+
 @dataclass
 class Settings:
     user: str = "root"
@@ -119,6 +142,7 @@ class Settings:
     connect_timeout: float = CONNECT_TIMEOUT
     config_path: str | None = None
     output: str | None = None
+    mcast: bool = False
 
     def __post_init__(self) -> None:
         if self.hosts is None:
@@ -634,6 +658,17 @@ remain. Loss of most of the file means the receiver could not keep up.
 Size suffixes are decimal bytes (256M = 256,000,000 bytes). Bandwidth
 suffixes are decimal bits (1G = 1 Gbps). --time overrides --size.
 Targets are Linux. The controller runs on Linux or macOS.
+
+Multicast (udp_pushcourse blind spot):
+  Run from foundation0 on br0 with udpcast installed. After unicast tests:
+
+    python3 netspeed.py --mcast foundation1 foundation2 foundation3
+
+  Or multicast only:
+
+    python3 netspeed.py mcast foundation1 foundation2 foundation3
+
+  Uses udpcast portbase {MCAST_DEFAULT_PORT} by default (pushcourse uses 9000).
 """
 
 
@@ -691,6 +726,81 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--output",
         help="Report file, or a directory for netspeed-YYYYMMDD-HHMMSS.txt",
+    )
+    parser.add_argument(
+        "--mcast",
+        action="store_true",
+        help="After per-host tests, run one udpcast multicast transfer to every host "
+        "(simulates udp_pushcourse; Linux sender with udpcast, e.g. foundation0)",
+    )
+    parser.set_defaults(strict_host_keys=None)
+    return parser
+
+
+def build_mcast_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="netspeed.py mcast",
+        description="Multicast imaging test via udpcast (udp_pushcourse traffic shape).",
+        epilog=(
+            "Defaults mirror udp_pushcourse except port base "
+            f"{MCAST_DEFAULT_PORT} (pushcourse uses 9000). Run on foundation0 with "
+            "udpcast installed. Requires udp-sender locally and udp-receiver on targets."
+        ),
+        formatter_class=WideFormatter,
+    )
+    parser.add_argument("hosts", nargs="+", help="All receiver hosts (tested together)")
+    parser.add_argument("--user", help="SSH user (default: root, or the config file)")
+    parser.add_argument("--key", help="SSH private key")
+    parser.add_argument("--config", help="Config file path")
+    parser.add_argument(
+        "--size",
+        help=f"Transfer size in decimal bytes (default: {format_bytes(DEFAULT_SIZE).replace(' ', '')})",
+    )
+    parser.add_argument("--mcast-addr", default=MCAST_DEFAULT_ADDR, help="Multicast rendezvous group")
+    parser.add_argument(
+        "--mcast-port",
+        type=int,
+        default=MCAST_DEFAULT_PORT,
+        help="udpcast --portbase (default avoids pushcourse port 9000)",
+    )
+    parser.add_argument(
+        "--mcast-interface",
+        default=MCAST_DEFAULT_INTERFACE,
+        help="Sender --interface (classroom bridge, usually br0)",
+    )
+    parser.add_argument(
+        "--mcast-bitrate",
+        default=MCAST_DEFAULT_BITRATE,
+        help="udp-sender --max-bitrate (default 800m, same as udp_pushcourse)",
+    )
+    parser.add_argument(
+        "--mcast-blocksize",
+        type=int,
+        default=MCAST_DEFAULT_BLOCKSIZE,
+        help="udp-sender -b / blocksize (default 1456)",
+    )
+    parser.add_argument(
+        "--connect-timeout",
+        type=float,
+        help=f"SSH timeout in seconds (default: {CONNECT_TIMEOUT})",
+    )
+    parser.add_argument(
+        "--output",
+        help="Report file, or a directory for netspeed-YYYYMMDD-HHMMSS.txt",
+    )
+    parser.add_argument(
+        "--strict-host-keys",
+        action="store_const",
+        const=True,
+        dest="strict_host_keys",
+        help="Use normal known_hosts checking for this run",
+    )
+    parser.add_argument(
+        "--no-strict-host-keys",
+        action="store_const",
+        const=False,
+        dest="strict_host_keys",
+        help="Do not pin host keys for this run",
     )
     parser.set_defaults(strict_host_keys=None)
     return parser
@@ -793,6 +903,7 @@ def load_settings(argv: list[str], home: Path | None = None, etc_dir: Path | Non
                 "output",
                 None,
             ),
+            mcast=bool(getattr(args, "mcast", False)),
         )
     except ValueError as exc:
         die(str(exc))
@@ -801,6 +912,49 @@ def load_settings(argv: list[str], home: Path | None = None, etc_dir: Path | Non
     if settings.connect_timeout <= 0:
         die("--connect-timeout must be > 0")
     return settings
+
+
+def load_mcast_settings(argv: list[str], home: Path | None = None, etc_dir: Path | None = None):
+    args = build_mcast_parser().parse_args(argv)
+    home_path = Path(home) if home is not None else Path.home()
+    etc_path = Path(etc_dir) if etc_dir is not None else Path("/etc")
+    try:
+        config_path = find_config(args.config, home_path, etc_path)
+        config = parse_config(config_path, home_path) if config_path else {}
+        key = _pick(expand_key(args.key, home_path) if args.key else None, config, "key", None)
+        size_default = config.get("size", DEFAULT_SIZE)
+        size = int(_pick(parse_size(args.size) if args.size else None, config, "size", size_default))
+        settings = Settings(
+            user=_pick(args.user, config, "user", "root"),
+            key=key or None,
+            strict_host_keys=bool(_pick(args.strict_host_keys, config, "strict_host_keys", False)),
+            size=size,
+            hosts=list(args.hosts),
+            connect_timeout=float(
+                args.connect_timeout if args.connect_timeout is not None else CONNECT_TIMEOUT
+            ),
+            config_path=str(config_path) if config_path else None,
+            output=_pick(
+                str(Path(args.output).expanduser()) if args.output else None,
+                config,
+                "output",
+                None,
+            ),
+        )
+        mcast = McastSettings(
+            addr=args.mcast_addr.strip(),
+            port=int(args.mcast_port),
+            interface=args.mcast_interface.strip(),
+            max_bitrate=args.mcast_bitrate.strip(),
+            blocksize=int(args.mcast_blocksize),
+        )
+    except ValueError as exc:
+        die(str(exc))
+    if mcast.port < 1 or mcast.port > 65530:
+        die(f"invalid --mcast-port: {mcast.port}")
+    if settings.connect_timeout <= 0:
+        die("--connect-timeout must be > 0")
+    return settings, mcast
 
 
 def ensure_key(settings: Settings) -> None:
@@ -2145,19 +2299,36 @@ def host_block(report: dict) -> list[str]:
     return lines
 
 
-def format_summary(local: dict, reports: list[dict]) -> list[str]:
+def format_summary(
+    local: dict,
+    reports: list[dict],
+    mcast_result: dict | None = None,
+    mcast: McastSettings | None = None,
+) -> list[str]:
     """Closing block: NIC, negotiated link, results, and whether they agree."""
     lines = ["Summary", "", *local_block(local)]
     for report in reports:
         lines.append("")
         lines.extend(host_block(report))
+    if mcast_result is not None and mcast is not None:
+        lines.append("")
+        lines.extend(mcast_host_block(mcast_result, mcast))
     return lines
 
 
-def render_report(local: dict, reports: list[dict], stamp: datetime) -> str:
+def render_report(
+    local: dict,
+    reports: list[dict],
+    stamp: datetime,
+    mcast_result: dict | None = None,
+    mcast: McastSettings | None = None,
+) -> str:
     lines = ["netspeed report", stamp.strftime("%Y-%m-%d %H:%M"), "", *local_block(local), ""]
     for report in reports:
         lines.extend(host_block(report))
+        lines.append("")
+    if mcast_result is not None and mcast is not None:
+        lines.extend(mcast_host_block(mcast_result, mcast))
         lines.append("")
     return "\n".join(lines).rstrip() + "\n"
 
@@ -2180,6 +2351,293 @@ def report_path(settings: Settings, stamp: datetime | None = None) -> Path:
 def write_report(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
+
+
+def parse_udpcast_bitrate(text: str) -> int:
+    """Parse udpcast-style bitrates (800m, 600m, 1000000) to bits per second."""
+    raw = (text or "").strip().lower()
+    if not raw:
+        raise ValueError("empty bitrate")
+    return parse_bandwidth(raw)
+
+
+def find_udpcast_sender() -> str:
+    for name in ("udp-sender", "/usr/sbin/udp-sender"):
+        path = shutil.which(name) if not name.startswith("/") else name
+        if path and Path(path).is_file():
+            return path
+        if name.startswith("/") and Path(name).is_file():
+            return name
+    raise TransferError(
+        "udp-sender not found on this machine. Install udpcast and run multicast tests "
+        "from foundation0 (or another Linux host on br0)."
+    )
+
+
+def remote_udpcast_receiver_path() -> str:
+    for path in ("/usr/sbin/udp-receiver", "/usr/bin/udp-receiver"):
+        if Path(path).is_file():
+            return path
+    return "/usr/sbin/udp-receiver"
+
+
+def mcast_remote_paths(token: str) -> tuple[str, str]:
+    safe = _check_token(token)
+    remote_file = f"/tmp/netspeed-mcast-{safe}.bin"
+    return remote_file, f"/tmp/netspeed-mcast-{safe}.sh"
+
+
+def mcast_cleanup_command(port: int, token: str) -> str:
+    remote_file, script = mcast_remote_paths(token)
+    return (
+        f"pkill -f 'udp-receiver.*{int(port)}' 2>/dev/null || true; "
+        f"rm -f {shlex.quote(remote_file)} {shlex.quote(script)}"
+    )
+
+
+def mcast_start_receiver_command(
+    mcast: McastSettings, token: str, receiver_bin: str
+) -> str:
+    remote_file, script = mcast_remote_paths(token)
+    receiver = shlex.quote(receiver_bin)
+    body = (
+        f"{receiver} \\\n"
+        f"  --mcast-rdv-address {shlex.quote(mcast.addr)} \\\n"
+        f"  --portbase {int(mcast.port)} \\\n"
+        f"  --file {shlex.quote(remote_file)} \\\n"
+        f"  --rcvbuf {int(mcast.receiver_buf)} \\\n"
+        f"  >/tmp/udp-receiver-{token}.log 2>&1 &\n"
+    )
+    return (
+        f"cat > {shlex.quote(script)} << 'EOFNS'\n{body}EOFNS\n"
+        f"chmod +x {shlex.quote(script)} && nohup {shlex.quote(script)} </dev/null >/dev/null 2>&1 &"
+    )
+
+
+def mcast_receiver_running(settings: Settings, host: str, port: int, timeout: float) -> bool:
+    cmd = f"pgrep -f 'udp-receiver.*{int(port)}'"
+    result = ssh_exec(settings, host, cmd, timeout)
+    return result.returncode == 0 and bool((result.stdout or "").strip())
+
+
+def best_unicast_udp_rate(reports: list[dict]) -> float | None:
+    best = 0.0
+    for report in reports:
+        for item in report.get("measurements") or []:
+            if str(item.get("proto") or "").lower() != "udp":
+                continue
+            seconds = float(item.get("sent_seconds") or item.get("seconds") or 0)
+            nbytes = float(item.get("sent_bytes") or item.get("bytes") or 0)
+            if seconds > 0 and nbytes > 0:
+                best = max(best, nbytes / seconds * 8)
+    return best if best > 0 else None
+
+
+def assess_mcast_simulation(
+    effective_bps: float,
+    mcast: McastSettings,
+    bottleneck_mbps: int | None,
+    best_unicast_bps: float | None,
+) -> str:
+    cap_bps = parse_udpcast_bitrate(mcast.max_bitrate)
+    byte_rate = effective_bps / 8
+    parts: list[str] = []
+    if best_unicast_bps and best_unicast_bps >= 500_000_000 and effective_bps < 150_000_000:
+        parts.append(
+            "Multicast throughput is far below unicast UDP on the same hosts. That pattern "
+            "usually means managed-switch multicast storm control, unknown-multicast rate "
+            "limits, or IGMP snooping — not bad cables or NIC negotiation."
+        )
+    elif bottleneck_mbps and bottleneck_mbps >= 1000:
+        slower = _matching_slower_tier(byte_rate, bottleneck_mbps)
+        if slower and slower.mbps <= 100 and effective_bps < cap_bps * 0.25:
+            parts.append(
+                f"Multicast rate is near {slower.name} while links negotiated at "
+                f"{format_link_mbps(bottleneck_mbps)}. Check classroom switch multicast "
+                "and storm-control settings."
+            )
+    if effective_bps < cap_bps * 0.2 and not parts:
+        parts.append(
+            f"Effective multicast throughput is well below the configured --max-bitrate "
+            f"({mcast.max_bitrate}). Loss and retransmits on the path are likely."
+        )
+    if not parts:
+        if effective_bps >= cap_bps * 0.5:
+            parts.append(
+                "Multicast throughput is in a reasonable range for the configured max-bitrate."
+            )
+        else:
+            parts.append(
+                "Multicast is slower than expected for the configured max-bitrate; "
+                "compare with unicast UDP and switch settings."
+            )
+    return " ".join(parts)
+
+
+def format_mcast_result(result: dict) -> str:
+    seconds = float(result.get("seconds") or 0)
+    nbytes = int(result.get("bytes") or 0)
+    receivers = f"{result.get('receivers_ok', 0)}/{result.get('receivers_total', 0)}"
+    if seconds <= 0:
+        return f"Multicast: FAILED ({receivers} receivers)"
+    rate = nbytes / seconds * 8
+    return (
+        f"Multicast:  {format_bitrate(rate)}    {format_byterate(nbytes / seconds)}    "
+        f"{format_bytes(nbytes)} in {seconds:.2f} s    receivers {receivers}"
+    )
+
+
+def mcast_host_block(result: dict, mcast: McastSettings) -> list[str]:
+    lines = [
+        "Multicast simulation (udpcast / udp_pushcourse shape)",
+        f"  Group {mcast.addr}  portbase {mcast.port}  interface {mcast.interface}  "
+        f"max-bitrate {mcast.max_bitrate}  blocksize {mcast.blocksize}",
+    ]
+    for line in result.get("lines") or []:
+        lines.append(f"  {line}")
+    main = format_mcast_result(result)
+    lines.append(f"  {main}")
+    assessment = result.get("assessment")
+    if assessment:
+        lines.extend(wrap_text(assessment))
+    return lines
+
+
+def prepare_mcast_file(nbytes: int) -> Path:
+    if nbytes <= 0:
+        die("multicast test size must be > 0")
+    fd, name = tempfile.mkstemp(prefix="netspeed-mcast-", suffix=".bin")
+    os.close(fd)
+    path = Path(name)
+    try:
+        with path.open("wb") as handle:
+            handle.truncate(nbytes)
+    except OSError as exc:
+        path.unlink(missing_ok=True)
+        raise TransferError(f"could not create multicast test file: {exc}") from exc
+    return path
+
+
+def run_mcast_transfer(settings: Settings, mcast: McastSettings, local: dict, reports: list[dict]) -> dict:
+    if platform.system() != "Linux":
+        raise TransferError("multicast simulation must run on Linux (use foundation0 on br0)")
+    sender = find_udpcast_sender()
+    token = secrets.token_hex(8)
+    hosts = list(settings.hosts or [])
+    if not hosts:
+        raise TransferError("at least one host is required for multicast test")
+    receiver_bin = remote_udpcast_receiver_path()  # path on target foundations
+    started: list[str] = []
+    result: dict = {
+        "ok": False,
+        "bytes": settings.size,
+        "seconds": 0.0,
+        "receivers_ok": 0,
+        "receivers_total": len(hosts),
+        "lines": [],
+        "assessment": "",
+        "effective_bps": 0.0,
+    }
+
+    def note(text: str) -> None:
+        result["lines"].append(text)
+
+    for host in hosts:
+        ssh_exec(settings, host, mcast_cleanup_command(mcast.port, token), settings.connect_timeout)
+
+    try:
+        for host in hosts:
+            proc = ssh_exec(
+                settings,
+                host,
+                mcast_start_receiver_command(mcast, token, receiver_bin),
+                settings.connect_timeout,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout or "").strip()
+                note(f"could not start receiver on {display_name(host)}: {detail or 'ssh failed'}")
+        time.sleep(MCAST_RECEIVER_WAIT)
+        for host in hosts:
+            if mcast_receiver_running(settings, host, mcast.port, MCAST_START_TIMEOUT):
+                started.append(host)
+            else:
+                note(f"receiver not running on {display_name(host)}")
+        if not started:
+            raise TransferError("no udp-receiver processes started")
+        note(f"receivers ready: {len(started)}/{len(hosts)}")
+
+        payload = prepare_mcast_file(settings.size)
+        try:
+            cmd = [
+                sender,
+                "--file",
+                str(payload),
+                "--interface",
+                mcast.interface,
+                "--mcast-rdv-address",
+                mcast.addr,
+                "--portbase",
+                str(mcast.port),
+                "--ttl",
+                str(mcast.ttl),
+                "--min-receivers",
+                str(len(started)),
+                "--max-wait",
+                str(mcast.max_wait),
+                "--max-bitrate",
+                mcast.max_bitrate,
+                "--blocksize",
+                str(mcast.blocksize),
+                "--sendbuf",
+                str(mcast.sender_buf),
+                "--nokbd",
+            ]
+            if mcast.full_duplex:
+                cmd.append("--full-duplex")
+            begin = time.perf_counter()
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=TRANSFER_TIMEOUT)
+            elapsed = time.perf_counter() - begin
+            if proc.returncode != 0:
+                detail = (proc.stdout or proc.stderr or "").strip()
+                raise TransferError(detail or f"udp-sender exited {proc.returncode}")
+            result["seconds"] = elapsed
+        finally:
+            payload.unlink(missing_ok=True)
+
+        remote_file, _ = mcast_remote_paths(token)
+        verified = 0
+        for host in started:
+            stat = ssh_exec(
+                settings,
+                host,
+                f"stat -c %s {shlex.quote(remote_file)} 2>/dev/null || echo 0",
+                settings.connect_timeout,
+            )
+            try:
+                size = int((stat.stdout or "0").strip())
+            except ValueError:
+                size = 0
+            if size == settings.size:
+                verified += 1
+        result["receivers_ok"] = verified
+        if verified != len(started):
+            note(f"size verified on {verified}/{len(started)} receivers")
+            result["ok"] = False
+        else:
+            result["ok"] = True
+        effective = settings.size / result["seconds"] * 8 if result["seconds"] > 0 else 0
+        result["effective_bps"] = effective
+        bottleneck = bottleneck_mbps(local, {"mbps": local.get("mbps")})
+        result["assessment"] = assess_mcast_simulation(
+            effective,
+            mcast,
+            bottleneck,
+            best_unicast_udp_rate(reports) if reports else None,
+        )
+    finally:
+        for host in hosts:
+            ssh_exec(settings, host, mcast_cleanup_command(mcast.port, token), settings.connect_timeout)
+    return result
 
 
 def run_host(settings: Settings, host: str, local: dict) -> dict:
@@ -2261,6 +2719,12 @@ def run_host(settings: Settings, host: str, local: dict) -> dict:
     return report
 
 
+def run_mcast_controller(settings: Settings, mcast: McastSettings, prior_reports: list[dict] | None) -> dict:
+    local = detect_link(settings.hosts[0] if settings.hosts else None)
+    print("Running udpcast multicast simulation...", file=sys.stderr, flush=True)
+    return run_mcast_transfer(settings, mcast, local, prior_reports or [])
+
+
 def run_controller(settings: Settings) -> int:
     local = detect_link(settings.hosts[0] if settings.hosts else None)
     nic = local.get("nic_mbps")
@@ -2277,11 +2741,39 @@ def run_controller(settings: Settings) -> int:
         if not report["ok"]:
             failed += 1
         print()
-    summary = format_summary(local, reports)
+    mcast_settings = McastSettings()
+    mcast_result: dict | None = None
+    if settings.mcast:
+        try:
+            mcast_result = run_mcast_controller(settings, mcast_settings, reports)
+            if not mcast_result.get("ok"):
+                failed += 1
+            print()
+            for line in mcast_host_block(mcast_result, mcast_settings):
+                print(line)
+        except Exception as exc:
+            failed += 1
+            mcast_result = {
+                "ok": False,
+                "bytes": settings.size,
+                "seconds": 0,
+                "receivers_ok": 0,
+                "receivers_total": len(settings.hosts or []),
+                "lines": [str(exc)],
+                "assessment": str(exc),
+            }
+            print(f"Multicast simulation FAILED: {exc}")
+    summary = format_summary(local, reports, mcast_result, mcast_settings if mcast_result else None)
     for line in summary:
         print(line)
     path = report_path(settings)
-    text = render_report(local, reports, datetime.now())
+    text = render_report(
+        local,
+        reports,
+        datetime.now(),
+        mcast_result,
+        mcast_settings if mcast_result else None,
+    )
     try:
         write_report(path, text)
     except OSError as exc:
@@ -2290,6 +2782,31 @@ def run_controller(settings: Settings) -> int:
         print()
         print(f"Report: {path}")
     return 1 if failed else 0
+
+
+def run_mcast_only(settings: Settings, mcast: McastSettings) -> int:
+    local = detect_link(settings.hosts[0] if settings.hosts else None)
+    print(f"Local: {format_link(local)}")
+    print()
+    try:
+        mcast_result = run_mcast_controller(settings, mcast, [])
+    except Exception as exc:
+        print(f"FAILED: {exc}", file=sys.stderr)
+        return 1
+    for line in mcast_host_block(mcast_result, mcast):
+        print(line)
+    stamp = datetime.now()
+    reports: list[dict] = []
+    path = report_path(settings, stamp)
+    text = render_report(local, reports, stamp, mcast_result, mcast)
+    try:
+        write_report(path, text)
+    except OSError as exc:
+        print(f"could not write report {path}: {exc}", file=sys.stderr)
+    else:
+        print()
+        print(f"Report: {path}")
+    return 0 if mcast_result.get("ok") else 1
 
 
 def main_serve(argv: list[str]) -> int:
@@ -2312,12 +2829,20 @@ def main_serve(argv: list[str]) -> int:
     return 0
 
 
+def main_mcast(argv: list[str]) -> int:
+    settings, mcast = load_mcast_settings(argv)
+    ensure_key(settings)
+    return run_mcast_only(settings, mcast)
+
+
 def main(argv: list[str] | None = None) -> int:
     if platform.system() == "Windows":
         die("Windows is not supported yet. Run this on Linux or macOS.")
     args = list(sys.argv[1:] if argv is None else argv)
     if args and args[0] == "serve":
         return main_serve(args[1:])
+    if args and args[0] == "mcast":
+        return main_mcast(args[1:])
     settings = load_settings(args)
     if not settings.hosts:
         if sys.stdin.isatty():
