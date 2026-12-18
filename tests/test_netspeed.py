@@ -229,6 +229,32 @@ def test_link_speed_labels_and_expected_hint():
     )
 
 
+def test_mcast_assessment_flags_switch_when_unicast_is_fast():
+    mcast = netspeed.McastSettings()
+    text = netspeed.assess_mcast_simulation(
+        88_000_000,
+        mcast,
+        1000,
+        900_000_000,
+    )
+    assert "storm control" in text or "multicast" in text
+    matched = netspeed.assess_mcast_simulation(700_000_000, mcast, 1000, 900_000_000)
+    assert "reasonable" in matched or "max-bitrate" in matched
+
+
+def test_mcast_format_and_bitrate_parse():
+    assert netspeed.parse_udpcast_bitrate("800m") == 800_000_000
+    result = {
+        "bytes": 64_000_000,
+        "seconds": 5.8,
+        "receivers_ok": 9,
+        "receivers_total": 9,
+    }
+    line = netspeed.format_mcast_result(result)
+    assert "Multicast:" in line
+    assert "receivers 9/9" in line
+
+
 def test_size_bandwidth_and_limits():
     assert netspeed.parse_size("256M") == 256_000_000
     assert netspeed.parse_size("1GB") == 1_000_000_000

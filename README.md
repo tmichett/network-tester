@@ -14,6 +14,16 @@ On foundation0, with keys already loaded:
 python3 netspeed.py workstation servera
 ```
 
+Multicast matches **udp_pushcourse** traffic (udpcast on `br0`). Use this to catch managed-switch multicast limits that unicast UDP misses. Run on foundation0 with udpcast installed:
+
+```bash
+# Unicast tests, then one multicast push to every host
+python3 netspeed.py --mcast foundation1 foundation2 foundation3
+
+# Multicast only (same udpcast shape, portbase 9900 by default)
+python3 netspeed.py mcast foundation1 foundation2 foundation3 --size 64M
+```
+
 From a Mac, pass the SSH user and key, or put them in the config file:
 
 ```bash
