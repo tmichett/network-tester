@@ -153,16 +153,17 @@ def test_summary_lists_device_link_and_results():
             "measurements": [],
         },
     ]
-    text = "\n".join(netspeed.format_summary(local, reports))
-    assert text.splitlines()[0] == "Summary"
+    text = "\n".join(netspeed.format_stdout_summary(local, reports))
+    assert "RESULTS SUMMARY" in text
+    assert "Executive summary" in text
     assert "192.168.15.57" in text
-    assert "NIC: enp44s0u2  2.5 Gbps capable" in text
-    assert "Link: 2.5 Gbps negotiated" in text
-    assert "Partner: 2.5 Gbps advertised" in text
-    assert "TCP push:" in text
-    assert "expected range" in text
     assert "workstation (172.25.250.10)" in text
-    assert "FAILED: connection refused" in text
+    assert "TCP:" in text
+    assert "2.5 Gbps negotiated" in text
+    assert "Per-host transfer lines above" in text
+    detail = "\n".join(netspeed.host_block(reports[0]))
+    assert "TCP push:" in detail
+    assert "expected range" in detail
 
 
 def test_report_file_is_the_neat_summary(tmp_path):
@@ -179,7 +180,8 @@ def test_report_file_is_the_neat_summary(tmp_path):
         }
     ]
     body = netspeed.render_report(local, reports, stamp)
-    assert body.startswith("netspeed report\n2026-12-17 13:49")
+    assert body.startswith("Executive summary\n")
+    assert "netspeed report\n2026-12-17 13:49" in body
     assert "Report:" not in body
     assert "NIC: en14  10 Gbps capable" in body
     assert "Link: 5 Gbps negotiated (5000Base-T)" in body
@@ -229,6 +231,101 @@ def test_link_speed_labels_and_expected_hint():
     )
 
 
+def test_mcast_as_hostname_is_rejected():
+    settings = netspeed.Settings(hosts=["foundation5", "mcast"])
+    with pytest.raises(SystemExit):
+        netspeed.reject_mcast_as_hostname(settings)
+
+
+def test_executive_summary_marks_switch_multicast_fail():
+    local = {"iface": "br0", "mbps": 1000, "nic_mbps": 1000, "partner_mbps": 1000}
+    remote = {"iface": "br0", "mbps": 1000, "nic_mbps": 1000, "partner_mbps": 1000}
+    measurements = [
+        {
+            "proto": "udp",
+            "direction": "pull",
+            "bytes": 64_000_000,
+            "seconds": 0.6,
+            "sent_bytes": 64_000_000,
+            "sent_seconds": 0.6,
+            "loss_pct": 0,
+        }
+    ]
+    reports = [
+        {
+            "name": "foundation5 (172.25.254.5)",
+            "ok": True,
+            "local": local,
+            "remote": remote,
+            "measurements": measurements,
+            "results": [],
+        }
+    ]
+    mcast = netspeed.McastSettings()
+    mcast_result = {
+        "bytes": 64_000_000,
+        "seconds": 5.0,
+        "receivers_ok": 1,
+        "receivers_total": 1,
+        "assessment": "",
+    }
+    rows = netspeed.build_summary_rows(local, reports, mcast_result, mcast)
+    path_row = [row for row in rows if row.system == "Multicast path"][0]
+    assert path_row.multicast.status == "FAIL"
+    lines = netspeed.executive_summary_lines(
+        local, reports, datetime(2026, 12, 19, 12, 0), mcast_result, mcast
+    )
+    assert "Executive summary" in lines[0]
+    assert any("Overall:" in line for line in lines)
+
+
+def test_link_speed_caption_includes_nic_and_expected():
+    info = {
+        "iface": "br0",
+        "mbps": 1000,
+        "nic_mbps": 1000,
+        "partner_mbps": 1000,
+        "detail": "bridge via enp0",
+    }
+    cap = netspeed.link_speed_caption(info)
+    assert "NIC 1 Gbps" in cap
+    assert "1 Gbps negotiated" in cap
+    assert "112–118 MB/s" in cap
+
+
+def test_assess_link_warn_when_nic_faster_than_negotiated_link():
+    info = {"iface": "enp1", "mbps": 1000, "nic_mbps": 10000, "partner_mbps": 10000}
+    verdict = netspeed.assess_link_verdict(info)
+    assert verdict.status == "WARN"
+    assert "cable" in verdict.detail.lower() or "switch" in verdict.detail.lower()
+
+
+def test_mcast_assessment_flags_switch_when_unicast_is_fast():
+    mcast = netspeed.McastSettings()
+    text = netspeed.assess_mcast_simulation(
+        88_000_000,
+        mcast,
+        1000,
+        900_000_000,
+    )
+    assert "storm control" in text or "multicast" in text
+    matched = netspeed.assess_mcast_simulation(700_000_000, mcast, 1000, 900_000_000)
+    assert "reasonable" in matched or "max-bitrate" in matched
+
+
+def test_mcast_format_and_bitrate_parse():
+    assert netspeed.parse_udpcast_bitrate("800m") == 800_000_000
+    result = {
+        "bytes": 64_000_000,
+        "seconds": 5.8,
+        "receivers_ok": 9,
+        "receivers_total": 9,
+    }
+    line = netspeed.format_mcast_result(result)
+    assert "Multicast:" in line
+    assert "receivers 9/9" in line
+
+
 def test_size_bandwidth_and_limits():
     assert netspeed.parse_size("256M") == 256_000_000
     assert netspeed.parse_size("1GB") == 1_000_000_000
@@ -259,6 +356,8 @@ def test_nic_parsers():
     assert netspeed.parse_ethtool_speed("Speed: 2500Mb/s\n") == 2500
     assert netspeed.parse_ethtool_speed("Speed: Unknown!\n") is None
     assert netspeed.parse_route_dev("172.25.250.9 dev br0 src 172.25.254.254 uid 0") == "br0"
+    assert netspeed.resolve_ipv4("172.25.254.5") == "172.25.254.5"
+    assert netspeed.route_lookup_target("foundation5") in ("foundation5", "172.25.254.5")
     assert netspeed.parse_darwin_iface("  interface: en0\n") == "en0"
     assert netspeed.parse_ifconfig_media("\tmedia: autoselect\n\tstatus: active\n") == (None, None)
     gigabit = "\tmedia: autoselect (1000baseT <full-duplex>)\n"
@@ -269,6 +368,9 @@ def test_nic_parsers():
         1000,
         "bridge via enp1s0,enp2s0",
     )
+    # br0 sysfs/ethtool may claim 10G; classroom link speed comes from physical bridge members.
+    assert netspeed.resolve_speed(10000, [("usb0", 1000)]) == (10000, None)
+    assert netspeed.resolve_speed(None, [("usb0", 1000)]) == (1000, "bridge via usb0")
     assert netspeed.resolve_speed(1000, [("enp1s0", 100)]) == (1000, None)
     assert netspeed.unknown_detail("virtio_net", "ens3") == "unknown (virtual NIC)"
     assert netspeed.unknown_detail("igb", "eth0") == "unknown"
