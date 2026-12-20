@@ -38,6 +38,68 @@ python3 netspeed.py mcast foundation5 --size 64M
 
 Default udpcast **portbase 9900** (UCF `udp_pushcourse` uses **9000**).
 
+When unicast UDP looks fine (~900 Mbps) but multicast is ~100 Mbps, the report calls out **managed-switch multicast storm control / IGMP** rather than a bad cable. See `python3 netspeed.py --help` for the expected-speed table by link type.
+
+## Reports and executive summary
+
+Every test run produces:
+
+| Artifact | Description |
+| --- | --- |
+| **`netspeed-YYYYMMDD-HHMMSS.txt`** | Full detail: NIC, negotiated link, each transfer, narrative conclusions |
+| **`netspeed-YYYYMMDD-HHMMSS.html`** | Same data with a **color-coded executive summary** at the top |
+
+The **executive summary** lists each system (local controller, each remote host, and a **Multicast path** row when udpcast ran) with **OK / WARN / FAIL** for:
+
+- **Link** — NIC capability, negotiated speed, partner advertised speed, **expected** throughput for that link (e.g. Gigabit → about 112–118 MB/s)
+- **TCP** and **UDP** — measured rate vs expected
+- **Multicast** — measured rate vs sender `--max-bitrate`; **FAIL** when unicast is fast and multicast is ~Fast Ethernet class (typical managed-switch throttle pattern)
+
+On the terminal, live per-host lines print as tests run. When finished, a **`RESULTS SUMMARY`** banner repeats the executive recap (without duplicating every transfer line). Paths to the `.txt` and `.html` files print last.
+
+```bash
+# Default: reports in the current directory
+python3 netspeed.py --mcast foundation5 --size 64M
+
+# Write under a dedicated folder
+mkdir -p ~/netspeed-reports
+python3 netspeed.py --mcast foundation5 --output ~/netspeed-reports
+```
+
+`--output` can be a **file path** or a **directory** (timestamped names are used in a directory).
+
+## Viewing HTML reports
+
+**Open one report in your default browser** (on a machine with a desktop):
+
+```bash
+python3 netspeed.py view netspeed-20261219-120000.html
+# or pass the .txt path — the sibling .html is opened
+```
+
+**Serve a folder over HTTP** so you can browse from another PC (e.g. foundation0 at `http://192.168.x.x:8080/`):
+
+```bash
+# Standalone server (bind 0.0.0.0 so the LAN can connect)
+python3 netspeed.py http ~/netspeed-reports --port 8080 --bind 0.0.0.0
+
+# Or run tests, write reports, then serve until Ctrl+C
+python3 netspeed.py --mcast foundation5 --size 64M --http
+python3 netspeed.py --mcast foundation5 --http 8080   # same; 8080 is the default with --http
+```
+
+`--http-bind` changes the listen address (default `0.0.0.0`). The server lists browser URLs and a **Latest** link to the HTML report from that run.
+
+Subcommands (not run during a normal test):
+
+| Command | Purpose |
+| --- | --- |
+| `netspeed.py view REPORT.html` | Open HTML report locally |
+| `netspeed.py http [DIR]` | Serve report directory (`--port`, `--bind`) |
+| `netspeed.py serve` | Internal remote listener (started via SSH by the controller) |
+
+## Config and SSH
+
 From a Mac, pass the SSH user and key, or put them in the config file:
 
 ```bash
@@ -53,11 +115,13 @@ cp config.example.ini ~/.config/network-tester/config
 
 With no hosts, in a terminal, the script prompts for the hosts, user, key, host-key mode, protocol, direction, and size.
 
-The written report lists what each NIC can do, the speed the link negotiated, the test results, and whether those agree. A 2.5 Gbps NIC negotiated at 1 Gbps, or a transfer that only reaches gigabit on a faster link, is called out as a likely switch or cable limit. The screen prints the report path. The file does not. The default name is `netspeed-YYYYMMDD-HHMMSS.txt` in the current directory. `--output` names the file, or a directory for that name.
+## Development
 
-Targets need Python 3 and SSH. The controller runs on Linux or macOS. Development tests use uv:
+Targets need Python 3 and SSH. The controller runs on Linux or macOS (multicast requires Linux on foundation0). Tests:
 
 ```bash
 uv sync --group dev
 uv run pytest
 ```
+
+Design notes: `docs/superpowers/specs/2026-12-17-netspeed-design.md`.

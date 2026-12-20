@@ -5,3 +5,6 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .venv/
+# Generated test reports (local runs)
+netspeed-20*.txt
+netspeed-20*.html
