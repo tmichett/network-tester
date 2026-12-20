@@ -6,6 +6,7 @@ The controller copies itself to each host over SSH, starts a short-lived listene
 
 ```bash
 python3 netspeed.py --help
+python3 netspeed.py mcast --help
 ```
 
 On foundation0, with keys already loaded:
@@ -14,15 +15,28 @@ On foundation0, with keys already loaded:
 python3 netspeed.py workstation servera
 ```
 
-Multicast matches **udp_pushcourse** traffic (udpcast on `br0`). Use this to catch managed-switch multicast limits that unicast UDP misses. Run on foundation0 with udpcast installed:
+## Multicast (`udp_pushcourse` / udpcast)
+
+Multicast uses **udpcast** (`udp-sender` on foundation0, `udp-receiver` on each target). It is **not** built into the Python script. Run the sender on **foundation0** on `br0`.
+
+There are **two** CLI forms. They are **not** interchangeable:
+
+| Form | Example | What it does |
+| --- | --- | --- |
+| **`--mcast`** (option, with dashes) | `python3 netspeed.py --mcast foundation5` | Normal per-host **TCP/UDP** tests, then **one** udpcast push to **all** listed hosts |
+| **`mcast`** (subcommand, no dashes) | `python3 netspeed.py mcast foundation5 --size 64M` | **Multicast only**; supports `--mcast-port`, `--mcast-bitrate`, `--mcast-interface`, etc. |
+
+Wrong: `python3 netspeed.py foundation5 mcast` — `mcast` is not a hostname. The script rejects that with a short hint.
 
 ```bash
-# Unicast tests, then one multicast push to every host
+# Unicast per host, then multicast to everyone listed
 python3 netspeed.py --mcast foundation1 foundation2 foundation3
 
-# Multicast only (same udpcast shape, portbase 9900 by default)
-python3 netspeed.py mcast foundation1 foundation2 foundation3 --size 64M
+# Multicast only (common quick check)
+python3 netspeed.py mcast foundation5 --size 64M
 ```
+
+Default udpcast **portbase 9900** (UCF `udp_pushcourse` uses **9000**).
 
 From a Mac, pass the SSH user and key, or put them in the config file:
 
